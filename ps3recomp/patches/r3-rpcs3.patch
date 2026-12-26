@@ -38906,10 +38906,10 @@ index 0000000..daeaeb3
 +}
 diff --git a/rpcs3/Emu/RSX/VK/VKR2Upscaler.cpp b/rpcs3/Emu/RSX/VK/VKR2Upscaler.cpp
 new file mode 100644
-index 0000000..5ae40f4
+index 0000000..7527c30
 --- /dev/null
 +++ b/rpcs3/Emu/RSX/VK/VKR2Upscaler.cpp
-@@ -0,0 +1,14017 @@
+@@ -0,0 +1,14135 @@
 +// R2PORT: Resistance 2 port addition (not upstream RPCS3). See VKR2Upscaler.h.
 +//
 +// How it works (all inert unless RSX_FSR=1/2/4; 4 = Intel XeSS, VKR2XeSS.cpp, FSR 3.1 fallback):
@@ -39542,6 +39542,11 @@ index 0000000..5ae40f4
 +		// (r2om_pair_nearest: R2 1120 foliage drawn as instances of one mesh paired with the neighbouring instance's bone
 +		// palette after the draw order shifted, motion of hundreds of pixels). An identical occurrence makes it static.
 +		u32 om_pair_near = 16;
++		// RSX_DLSS_OBJMV_PAL_SIG (default 1; 0 = off, 2 = check): the bone palette searches of RSX_DLSS_OBJMV_PAIR_NEAREST
++		// and RSX_DLSS_OBJMV_GUARD_TRUST reject far copies by a small per-palette signature (om_pal_sig) instead of
++		// reading up to 32 + 64 whole palettes per skinned draw. Same pairs and trust. 2 also computes the full distance
++		// of every rejected copy and counts the wrong rejections (0 expected).
++		u32 om_pal_sig = 1;
 +		// RSX_AA_OBJMV_DEFER_SPEC (default 1; 0 = off): a command buffer closing with deferred draws (RSX_AA_OBJMV_DEFER)
 +		// copies their constants to spare history slots; the late starts among them keep the copy, so they have their own
 +		// velocity next frame. RSX_AA_OBJMV_DEFER_HIST alone only covered the flip's command buffer (R2 1120 19:06 run.log:
@@ -39926,6 +39931,7 @@ index 0000000..5ae40f4
 +		if (const char* e = std::getenv("RSX_DLSS_OBJMV_DEFORM_REBASE"); e && *e) r.om_rebase = std::atoi(e) != 0;
 +		if (const char* e = std::getenv("RSX_DLSS_OBJMV_DEFORM_SUBRANGE"); e && *e) r.om_subrange = std::atoi(e) != 0;
 +		if (const char* e = std::getenv("RSX_DLSS_OBJMV_PAIR_NEAREST"); e && *e) r.om_pair_near = static_cast<u32>(std::clamp(std::atoi(e), 0, 64));
++		if (const char* e = std::getenv("RSX_DLSS_OBJMV_PAL_SIG"); e && *e) r.om_pal_sig = static_cast<u32>(std::clamp(std::atoi(e), 0, 2));
 +		if (const char* e = std::getenv("RSX_AA_OBJMV_DEFER_SPEC"); e && *e) r.om_late_spec = *e != '0';
 +		if (const char* e = std::getenv("RSX_AA_STATIC_SNAP"); e && *e) r.static_snap = std::atoi(e) != 0;
 +		if (const char* e = std::getenv("RSX_AA_STATIC_SNAP_PX"); e && *e) r.static_snap_px = std::clamp(static_cast<float>(std::atof(e)), 0.f, 1.f);
@@ -42603,6 +42609,7 @@ index 0000000..5ae40f4
 +		u32 om_np_checked = 0, om_np_clear = 0, om_np_repaired = 0, om_np_trust = 0, om_np_far = 0, om_np_ambig = 0; // RSX_DLSS_OBJMV_NEAREST_PAIR
 +		u32 om_sway_frame = 0, om_sway_runs = 0, om_sway_chk = 0; // RSX_DLSS_OBJMV_SWAY: probe checks this frame (bounded) / per log window
 +		u32 om_pn_checked = 0, om_pn_repaired = 0, om_pn_static = 0; // RSX_DLSS_OBJMV_PAIR_NEAREST
++		u64 om_ps_reject = 0, om_ps_full = 0, om_ps_wrong = 0; // RSX_DLSS_OBJMV_PAL_SIG: copies rejected / compared in full / (=2) wrongly rejected
 +		u32 vote_fail_logged = 0;
 +		// RSX_AA_CAMERA_EXACT (since the last fps line, except ex_proven)
 +		bool ex_proven = false;        // a moving exact camera was confirmed by the matched static draws at least once
@@ -42979,6 +42986,14 @@ index 0000000..5ae40f4
 +	// generation. A previous-frame entry's matrix is final once resolved (state 1), only those are cached. Used from the
 +	// serialized classify path (lane helper or inline after a join), like the g_r2 counters it updates.
 +	constexpr double om_pts0[4][4] = { {0, 0, 0, 1}, {1, 0, 0, 1}, {0, 1, 0, 1}, {0, 0, 1, 1} };
++	// RSX_DLSS_OBJMV_PAL_SIG: a bone palette summed into groups (runs of its constants x matrix row x component)
++	struct alignas(64) om_pal_sig
++	{
++		static constexpr u32 runs = 8, groups = runs * 12;
++		double c[12]; // the runs of s added up: rejects most copies from two cache lines
++		double mag;   // sum of |value|: bounds the rounding error of c and s
++		double s[groups];
++	};
 +	struct om_cache_t
 +	{
 +		struct proj { u32 gen = 0; m4 B; double a[4][4]; };
@@ -42988,6 +43003,9 @@ index 0000000..5ae40f4
 +		std::vector<proj> p;       // per prev_F entry: Sp * M and om_pts0 through it
 +		flat_map<om_map_n> occ[2]; // om_prev kbase / prev_loose lkbase -> offset into list + 1
 +		std::vector<u32> list;     // per base: count, then the entries of ordinals 0 .. count - 1
++		struct sig_ref { u32 gen = 0, i = 0; };
++		std::vector<sig_ref> sig_of; // per prev_F entry: its signature in sig (RSX_DLSS_OBJMV_PAL_SIG)
++		std::vector<om_pal_sig> sig;
 +		u64 proj_hits = 0, proj_miss = 0, occ_hits = 0, occ_miss = 0;
 +	};
 +	om_cache_t g_omc;
@@ -42998,11 +43016,13 @@ index 0000000..5ae40f4
 +		if (++c.gen == 0)
 +		{
 +			for (auto& x : c.p) x.gen = 0;
++			for (auto& x : c.sig_of) x.gen = 0;
 +			c.gen = 1;
 +		}
 +		c.occ[0].clear();
 +		c.occ[1].clear();
 +		c.list.clear();
++		c.sig.clear();
 +	}
 +
 +	// The screen transform of last frame's camera (om_pick_nearest's Sp)
@@ -43987,6 +44007,73 @@ index 0000000..5ae40f4
 +		return 0;
 +	}
 +
++	// RSX_DLSS_OBJMV_PAL_SIG: a palette's signature (n constants of pal, as om_pal_l1 reads them)
++	void om_pal_sign(om_pal_sig& o, const float* a, const u16* pal, usz n)
++	{
++		const __m128d abs_mask = _mm_castsi128_pd(_mm_set1_epi64x(0x7fffffffffffffffll));
++		__m128d mag = _mm_setzero_pd(), all[6] = {};
++		for (u32 r = 0; r < om_pal_sig::runs; ++r)
++		{
++			__m128d t[6] = {};
++			u32 g = 0;
++			for (usz i = n * r / om_pal_sig::runs, end = n * (r + 1) / om_pal_sig::runs; i < end; ++i)
++			{
++				const __m128 v = _mm_loadu_ps(a + pal[i] * 4u);
++				const __m128d lo = _mm_cvtps_pd(v), hi = _mm_cvtps_pd(_mm_movehl_ps(v, v));
++				t[g] = _mm_add_pd(t[g], lo);
++				t[g + 1] = _mm_add_pd(t[g + 1], hi);
++				mag = _mm_add_pd(mag, _mm_add_pd(_mm_and_pd(lo, abs_mask), _mm_and_pd(hi, abs_mask)));
++				g = g == 4 ? 0 : g + 2;
++			}
++			for (u32 k = 0; k < 6; ++k)
++			{
++				_mm_storeu_pd(o.s + r * 12 + k * 2, t[k]);
++				all[k] = _mm_add_pd(all[k], t[k]);
++			}
++		}
++		for (u32 k = 0; k < 6; ++k) _mm_storeu_pd(o.c + k * 2, all[k]);
++		o.mag = _mm_cvtsd_f64(_mm_add_sd(mag, _mm_unpackhi_pd(mag, mag)));
++	}
++
++	// A lower bound of om_pal_l1 of the two palettes: |sum of differences| <= sum of |differences| in every group, less a
++	// margin above the rounding error of the sums. NaN (a palette with inf / NaN) compares false: the caller reads it all.
++	// The coarse sums decide when they already reach bound.
++	double om_pal_sig_l1(const om_pal_sig& a, const om_pal_sig& b, double bound)
++	{
++		const __m128d abs_mask = _mm_castsi128_pd(_mm_set1_epi64x(0x7fffffffffffffffll));
++		const double margin = 1e-12 * (a.mag + b.mag);
++		__m128d co[2] = {};
++		for (u32 i = 0; i < 12; i += 4)
++			for (u32 k = 0; k < 2; ++k)
++				co[k] = _mm_add_pd(co[k], _mm_and_pd(_mm_sub_pd(_mm_loadu_pd(a.c + i + k * 2), _mm_loadu_pd(b.c + i + k * 2)), abs_mask));
++		co[0] = _mm_add_pd(co[0], co[1]);
++		if (const double d = _mm_cvtsd_f64(_mm_add_sd(co[0], _mm_unpackhi_pd(co[0], co[0]))) - margin; d >= bound) return d;
++		__m128d acc[4] = {};
++		static_assert(om_pal_sig::groups % 8 == 0);
++		for (u32 i = 0; i < om_pal_sig::groups; i += 8)
++			for (u32 k = 0; k < 4; ++k)
++				acc[k] = _mm_add_pd(acc[k], _mm_and_pd(_mm_sub_pd(_mm_loadu_pd(a.s + i + k * 2), _mm_loadu_pd(b.s + i + k * 2)), abs_mask));
++		const __m128d s = _mm_add_pd(_mm_add_pd(acc[0], acc[1]), _mm_add_pd(acc[2], acc[3]));
++		return _mm_cvtsd_f64(_mm_add_sd(s, _mm_unpackhi_pd(s, s))) - margin;
++	}
++
++	// The signature of previous-frame entry q's palette, made once per frame. Valid until the next call.
++	const om_pal_sig& om_prev_pal_sig(u32 q)
++	{
++		const auto& pf = g_r2.prev_F;
++		auto& c = g_omc;
++		if (c.sig_of.size() < pf.e.size()) c.sig_of.resize(pf.e.size());
++		auto& x = c.sig_of[q];
++		if (x.gen != c.gen)
++		{
++			x.gen = c.gen;
++			x.i = static_cast<u32>(c.sig.size());
++			const auto& pal = pf.e[q].prog->pal;
++			om_pal_sign(c.sig.emplace_back(), pf.consts.data() + pf.e[q].const_off, pal.data(), pal.size());
++		}
++		return c.sig[x.i];
++	}
++
 +	// RSX_DLSS_OBJMV_PAIR_NEAREST (om_classify, exact-key pairs whose constants changed): re-pairs e with the closest
 +	// previous occurrence of its draw (r2om_pair_nearest, under half the ordinal pair's distance d0). True: identical
 +	// constants, static (camera motion); false: own motion, e.prev possibly re-paired.
@@ -44341,9 +44428,36 @@ index 0000000..5ae40f4
 +				if (std::memcmp(a + c * 4, b + c * 4, 4 * sizeof(float)) != 0)
 +				{
 +					// RSX_DLSS_OBJMV_PAIR_NEAREST: the palette of another instance (the draw order shifted)?
++					om_pal_sig es;
++					bool es_done = false;
++					const mvp_entry* full_q = nullptr; // the last palette compared without a bound (the pair's: asked twice)
++					double full_d = 0;
 +					const auto pal_dist = [&](const mvp_entry& q, double bound) -> double
 +					{
 +						const float* qb = st.prev_F.consts.data() + q.const_off;
++						const u32 sig = r2cfg().om_pal_sig;
++						if (!sig) return om_pal_l1(a, qb, e.prog->pal.data(), e.prog->pal.size(), bound);
++						if (bound == HUGE_VAL)
++						{
++							if (full_q != &q)
++							{
++								full_d = om_pal_l1(a, qb, e.prog->pal.data(), e.prog->pal.size(), bound);
++								full_q = &q;
++							}
++							return full_d;
++						}
++						if (!es_done)
++						{
++							om_pal_sign(es, a, e.prog->pal.data(), e.prog->pal.size());
++							es_done = true;
++						}
++						if (const double lb = om_pal_sig_l1(es, om_prev_pal_sig(static_cast<u32>(&q - st.prev_F.e.data())), bound); lb >= bound)
++						{
++							st.om_ps_reject++;
++							if (sig == 2 && om_pal_l1(a, qb, e.prog->pal.data(), e.prog->pal.size(), bound) < bound) st.om_ps_wrong++;
++							return lb;
++						}
++						st.om_ps_full++;
 +						return om_pal_l1(a, qb, e.prog->pal.data(), e.prog->pal.size(), bound);
 +					};
 +					if (np_clear)
@@ -48129,6 +48243,10 @@ index 0000000..5ae40f4
 +					r2log("objmv pairing by nearest constants (RSX_DLSS_OBJMV_PAIR_NEAREST=%u): %u changed skinned / non-affine pairs checked, %u re-paired with another occurrence (%u identical: static); late-start copies at command buffer ends %u, kept %u (RSX_AA_OBJMV_DEFER_SPEC=%d)",
 +						r2cfg().om_pair_near, st.om_pn_checked, st.om_pn_repaired, st.om_pn_static, o.t_late_spec, o.t_late_promo, r2cfg().om_late_spec ? 1 : 0);
 +				st.om_pn_checked = st.om_pn_repaired = st.om_pn_static = 0;
++				if (r2cfg().om_pal_sig && (st.om_ps_reject || st.om_ps_full))
++					r2log("objmv palette signatures (RSX_DLSS_OBJMV_PAL_SIG=%u): %llu bone palettes rejected by signature, %llu compared in full, %llu wrong rejections (only checked with 2)",
++						r2cfg().om_pal_sig, static_cast<unsigned long long>(st.om_ps_reject), static_cast<unsigned long long>(st.om_ps_full), static_cast<unsigned long long>(st.om_ps_wrong));
++				st.om_ps_reject = st.om_ps_full = st.om_ps_wrong = 0;
 +				o.t_late_spec = o.t_late_promo = 0;
 +				if (r2cfg().om_nowrite) r2log("objmv nowrite (RSX_DLSS_OBJMV_NOWRITE=%d): %u non-depth-writing scene draws given their own velocity (onepass)", r2cfg().om_nowrite, st.om_nw_n);
 +				st.om_nw_n = 0;
