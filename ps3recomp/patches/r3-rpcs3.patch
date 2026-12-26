@@ -22110,7 +22110,7 @@ index c9bed75..cb4443c 100644
  }
  
 diff --git a/rpcs3/Emu/RSX/VK/VKPresent.cpp b/rpcs3/Emu/RSX/VK/VKPresent.cpp
-index 4afff84..678fc0a 100644
+index 4afff84..fe01ef9 100644
 --- a/rpcs3/Emu/RSX/VK/VKPresent.cpp
 +++ b/rpcs3/Emu/RSX/VK/VKPresent.cpp
 @@ -1,10 +1,12 @@
@@ -22497,7 +22497,7 @@ index 4afff84..678fc0a 100644
  		res()->texture_cache.invalidate_range(*m_current_command_buffer, range, rsx::invalidation_cause::read);
  		image_to_flip = res()->texture_cache.upload_image_simple(*m_current_command_buffer, expected_format, info->address, info->width, info->height, info->pitch);
  	}
-@@ -432,14 +680,58 @@ vk::viewable_image* VKGSRender::get_present_source(/* inout */ vk::present_surfa
+@@ -432,14 +680,71 @@ vk::viewable_image* VKGSRender::get_present_source(/* inout */ vk::present_surfa
  	return image_to_flip;
  }
  
@@ -22529,6 +22529,19 @@ index 4afff84..678fc0a 100644
 +	return v > 0;
 +}
 +
++// R3PORT RSX_PRESENT_SNAP (default 1, 0 = off): a frame whose last pass is drawn into a target a pixel or two inside the
++// display buffer (get_present_source's inset case, 1278x718 in 1280x720) has a slightly different aspect ratio, so that one
++// frame was shown at 1920x1078 instead of 1920x1080, with stale lines under it. DLSS-G re-creates its feature for every new
++// size of the game rectangle (0.2 s there and 0.2 s back: R3 Haven, the dropship at the barn, every few seconds).
++// Within about 2 guest pixels of the rectangle of the whole display buffer, that rectangle is used.
++static bool r3_present_snap(const areau& now, const areau& whole, const size2u& out)
++{
++	static const bool on = [] { const char* e = std::getenv("RSX_PRESENT_SNAP"); return !(e && *e == '0'); }();
++	const auto near_to = [](u32 a, u32 b, u32 tol) { return (a > b ? a - b : b - a) <= tol; };
++	const u32 tx = std::max(4u, out.width / 480), ty = std::max(4u, out.height / 270);
++	return on && near_to(now.x1, whole.x1, tx) && near_to(now.x2, whole.x2, tx) && near_to(now.y1, whole.y1, ty) && near_to(now.y2, whole.y2, ty);
++}
++
  bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
  {
 +	if (r2_min_pause_hold(m_frame ? m_frame->handle() : nullptr, info.emu_flip)) return false; // R3PORT: RSX_MIN_PAUSE
@@ -22556,7 +22569,7 @@ index 4afff84..678fc0a 100644
  	if (!info.emu_flip)
  	{
  		// Native UI flips are requested from the local task. Submit outstanding work first.
-@@ -456,6 +748,8 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
+@@ -456,6 +761,8 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
  		}
  	}
  
@@ -22565,7 +22578,7 @@ index 4afff84..678fc0a 100644
  	if (m_vsync_mode != g_cfg.video.vsync)
  	{
  		swapchain_unavailable = true;
-@@ -484,9 +778,15 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
+@@ -484,9 +791,15 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
  		}
  	}
  
@@ -22583,7 +22596,7 @@ index 4afff84..678fc0a 100644
  
  	if (m_current_frame == &m_aux_frame_context)
  	{
-@@ -512,6 +812,18 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
+@@ -512,6 +825,18 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
  		frame_context_cleanup(m_current_frame);
  	}
  
@@ -22602,7 +22615,16 @@ index 4afff84..678fc0a 100644
  	if (info.skip_frame || swapchain_unavailable)
  	{
  		if (!info.skip_frame)
-@@ -605,14 +917,18 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
+@@ -560,6 +885,8 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
+ 			buffer_pitch = buffer_width * 4;
+ 	}
+ 
++	const size2u display_dims{ buffer_width, buffer_height }; // R3PORT RSX_PRESENT_SNAP
++
+ 	// Scan memory for required data. This is done early to optimize waiting for the driver image acquire below.
+ 	vk::viewable_image* image_to_flip = nullptr;
+ 	vk::viewable_image* image_to_flip2 = nullptr;
+@@ -605,14 +932,18 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
  
  	if (info.emu_flip)
  	{
@@ -22621,7 +22643,7 @@ index 4afff84..678fc0a 100644
  	while (VkResult status = m_swapchain->acquire_next_swapchain_image(m_current_frame->acquire_signal_semaphore, timeout, &m_current_frame->present_image))
  	{
  		switch (status)
-@@ -633,7 +949,8 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
+@@ -633,7 +964,8 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
  			continue;
  		}
  		case VK_SUBOPTIMAL_KHR:
@@ -22631,7 +22653,7 @@ index 4afff84..678fc0a 100644
  			break;
  		case VK_ERROR_OUT_OF_DATE_KHR:
  			rsx_log.warning("vkAcquireNextImageKHR failed with VK_ERROR_OUT_OF_DATE_KHR. Flip request ignored until surface is recreated.");
-@@ -646,7 +963,7 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
+@@ -646,7 +978,7 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
  				return false;
  		}
  
@@ -22640,7 +22662,7 @@ index 4afff84..678fc0a 100644
  		{
  			// Image is valid, new swapchain will be generated later
  			break;
-@@ -655,6 +972,7 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
+@@ -655,12 +987,26 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
  
  	// Confirm that the driver did not silently fail
  	ensure(m_current_frame->present_image != umax);
@@ -22648,7 +22670,27 @@ index 4afff84..678fc0a 100644
  
  	// Calculate output dimensions. Done after swapchain acquisition in case it was recreated.
  	areai aspect_ratio;
-@@ -847,9 +1165,16 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
+ 	if (!g_cfg.video.stretch_to_display_area)
+ 	{
+-		const auto converted = avconfig.aspect_convert_region({ buffer_width, buffer_height }, m_swapchain_dims);
++		auto converted = avconfig.aspect_convert_region({ buffer_width, buffer_height }, m_swapchain_dims);
++		if (display_dims.width && display_dims.height && !avconfig.stereo_enabled)
++		{
++			// R3PORT RSX_PRESENT_SNAP
++			if (const auto whole = avconfig.aspect_convert_region(display_dims, m_swapchain_dims);
++				!(whole == converted) && r3_present_snap(converted, whole, m_swapchain_dims))
++			{
++				static bool said = false;
++				if (!said) std::fprintf(stderr, "[present] a %ux%u picture fills %ux%u: shown as the whole %ux%u display buffer (RSX_PRESENT_SNAP=0 off)\n",
++					buffer_width, buffer_height, converted.width(), converted.height(), display_dims.width, display_dims.height);
++				said = true;
++				converted = whole;
++			}
++		}
+ 		aspect_ratio = static_cast<areai>(converted);
+ 	}
+ 	else
+@@ -847,9 +1193,16 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
  	{
  		const bool use_full_rgb_range_output = g_cfg.video.full_rgb_range_output.get();
  
@@ -22667,7 +22709,7 @@ index 4afff84..678fc0a 100644
  			if (image_to_flip2) calibration_src.push_back(image_to_flip2);
  
  			if (m_output_scaling == output_scaling_mode::fsr && !avconfig.stereo_enabled) // 3D will be implemented later
-@@ -890,11 +1215,15 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
+@@ -890,11 +1243,15 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
  		else
  		{
  			// Do raw transfer here as there is no image object associated with textures owned by the driver (TODO)
@@ -22684,7 +22726,7 @@ index 4afff84..678fc0a 100644
  			rgn.dstOffsets[0] = { aspect_ratio.x1, aspect_ratio.y1, 0 };
  			rgn.dstOffsets[1] = { aspect_ratio.x2, aspect_ratio.y2, 1 };
  
-@@ -904,10 +1233,12 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
+@@ -904,10 +1261,12 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
  				target_layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
  			}
  
@@ -22698,7 +22740,7 @@ index 4afff84..678fc0a 100644
  	if (g_cfg.video.debug_overlay || has_overlay)
  	{
  		if (target_layout != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL)
-@@ -997,6 +1328,8 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
+@@ -997,6 +1356,8 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
  		direct_fbo->release();
  	}
  
@@ -22707,7 +22749,7 @@ index 4afff84..678fc0a 100644
  	if (target_layout != present_layout)
  	{
  		vk::change_image_layout(*m_current_command_buffer, target_image, target_layout, present_layout, subresource_range);
-@@ -1010,8 +1343,236 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
+@@ -1010,8 +1371,236 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
  	return true;
  }
  
@@ -22944,7 +22986,7 @@ index 4afff84..678fc0a 100644
  	// Data sync
  	const rsx::surface_scaling_config_t active_res_scaling_config =
  	{
-@@ -1032,6 +1593,27 @@ void VKGSRender::post_present()
+@@ -1032,6 +1621,27 @@ void VKGSRender::post_present()
  		res()->surface_cache.sync_scaling_config(*m_current_command_buffer, active_res_scaling_config);
  		RSX(m_ctx)->resolution_scaling_config = active_res_scaling_config;
  
