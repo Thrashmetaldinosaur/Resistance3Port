@@ -5540,7 +5540,7 @@ index 0000000..eb21601
 +	}
 +}
 diff --git a/rpcs3/Emu/RSX/Core/RSXCoreRenderer.cpp b/rpcs3/Emu/RSX/Core/RSXCoreRenderer.cpp
-index de335fa..f1a674d 100644
+index de335fa..690a9a3 100644
 --- a/rpcs3/Emu/RSX/Core/RSXCoreRenderer.cpp
 +++ b/rpcs3/Emu/RSX/Core/RSXCoreRenderer.cpp
 @@ -7,11 +7,126 @@
@@ -5670,11 +5670,16 @@ index de335fa..f1a674d 100644
  	static void decode_raster_state(const rsx_state& regs, raster_state& state)
  	{
  		state.cull_face_enabled = regs.cull_face_enabled();
-@@ -339,6 +454,31 @@ namespace rsx
+@@ -339,6 +454,36 @@ namespace rsx
  
  	void core_renderer::begin()
  	{
 +		if (r2prof::enabled) { s_r2prof_draw_t0 = r2prof::now_ns(); r2prof::in_draw = true; } // R2PORT
++		else if (r2prof::overlay && ++r2prof::overlay_draw_tick >= r2prof::overlay_draw_step) // R3PORT: F3 overlay
++		{
++			r2prof::overlay_draw_tick = 0;
++			s_r2prof_draw_t0 = r2prof::now_ns();
++		}
 +		r2prof::scope_x r2prof_begin(r2prof::dr_begin_ns); // R2PORT round 7
 +		port_rcpu_scope r2_rc(RC_STATE); // R3PORT: PORT_RSX_CPU_PROF
 +
@@ -5702,7 +5707,7 @@ index de335fa..f1a674d 100644
  		if (m_ctx->cond_render.hw_cond_active)
  		{
  			if (!m_ctx->cond_render.eval_pending())
-@@ -352,8 +492,16 @@ namespace rsx
+@@ -352,8 +497,16 @@ namespace rsx
  		else if (m_ctx->cond_render.eval_pending())
  		{
  			// Evaluate conditional rendering test or enable hw cond render until results are available
@@ -5720,7 +5725,7 @@ index de335fa..f1a674d 100644
  				// In this mode, it is possible to skip the cond render while the backend is still processing data.
  				// The backend guarantees that any draw calls emitted during this time will NOT generate any ROP writes
  				ensure(!m_ctx->cond_render.hw_cond_active);
-@@ -383,13 +531,27 @@ namespace rsx
+@@ -383,13 +536,27 @@ namespace rsx
  
  		m_ctx->in_begin_end = true;
  
@@ -5750,7 +5755,7 @@ index de335fa..f1a674d 100644
  
  		// Binding the framebuffer reads the viewport
  		if (auto& state = m_ctx->draw_state;
-@@ -400,22 +562,42 @@ namespace rsx
+@@ -400,22 +567,42 @@ namespace rsx
  			state.dirty.set(draw_state_t::group::viewport);
  		}
  
@@ -5798,7 +5803,7 @@ index de335fa..f1a674d 100644
  
  			const auto renderer = RSX(m_ctx)->renderer();
  			const bool ended = renderer->end_draw();
-@@ -436,8 +618,12 @@ namespace rsx
+@@ -436,8 +623,12 @@ namespace rsx
  				execute_nop_draw();
  			}
  		}
@@ -5812,7 +5817,7 @@ index de335fa..f1a674d 100644
  	}
  
  	void core_renderer::on_renderer_changed()
-@@ -485,10 +671,13 @@ namespace rsx
+@@ -485,10 +676,13 @@ namespace rsx
  			return;
  		}
  
@@ -5829,7 +5834,7 @@ index de335fa..f1a674d 100644
  
  		// The bits are consumed here. The backend looks up its pipeline from the draw state groups instead.
  		update_program_state(program_bits);
-@@ -677,6 +866,8 @@ namespace rsx
+@@ -677,6 +871,8 @@ namespace rsx
  			return;
  		}
  
@@ -5838,7 +5843,7 @@ index de335fa..f1a674d 100644
  		// Binding the framebuffer for the clear reads the viewport.
  		// Groups decoded here stay dirty until the next executed draw.
  		decode_draw_state();
-@@ -706,6 +897,11 @@ namespace rsx
+@@ -706,6 +902,11 @@ namespace rsx
  
  	void core_renderer::post_draw_hook()
  	{
@@ -5850,17 +5855,18 @@ index de335fa..f1a674d 100644
  		if (RSX(m_ctx)->capture_current_frame)
  		{
  			capture::capture_draw_memory(RSX(m_ctx));
-@@ -714,6 +910,17 @@ namespace rsx
+@@ -714,6 +915,18 @@ namespace rsx
  		m_ctx->in_begin_end = false;
  		m_ctx->stats.draw_calls++;
  
 +		// R2PORT round 7: the tail of the hook below runs after the draw window closes (counted in outside draws)
 +		struct r2_tail_t { u64 t0 = 0; ~r2_tail_t() { if (t0) r2prof::addx(r2prof::dr_post_ns, r2prof::now_ns() - t0); } } r2_tail;
-+		if (r2prof::enabled && s_r2prof_draw_t0) // R2PORT: begin() .. end of draw
++		if ((r2prof::enabled || r2prof::overlay) && s_r2prof_draw_t0) // R2PORT: begin() .. end of draw
 +		{
 +			const u64 r2prof_now = r2prof::now_ns();
 +			r2prof::add(r2prof::g.draw_ns, r2prof_now - s_r2prof_draw_t0);
-+			r2_tail.t0 = r2prof_now;
++			r2prof::add(r2prof::g.draw_timed, 1);
++			if (r2prof::enabled) r2_tail.t0 = r2prof_now;
 +			s_r2prof_draw_t0 = 0;
 +			r2prof::in_draw = false;
 +		}
@@ -69520,10 +69526,10 @@ index 0000000..62af424
 +}
 diff --git a/rpcs3/Emu/RSX/port_prof.h b/rpcs3/Emu/RSX/port_prof.h
 new file mode 100644
-index 0000000..97105fd
+index 0000000..9879158
 --- /dev/null
 +++ b/rpcs3/Emu/RSX/port_prof.h
-@@ -0,0 +1,395 @@
+@@ -0,0 +1,403 @@
 +#pragma once
 +
 +// R2PORT: R2_RSX_PROF=1 counters for the Resistance 2 port. The bridge (r2rsx_bridge.cpp) sets
@@ -69544,6 +69550,12 @@ index 0000000..97105fd
 +namespace r2prof
 +{
 +	inline bool enabled = false;
++	// R3PORT: the F3 overlay is shown. Only what its text needs: frames, draws and the wall time of one draw in
++	// overlay_draw_step. The per-phase timers above (~40 clock reads per draw) stay off; they cost about a fifth
++	// of rsx::thread in a draw-heavy scene and also turned RSX_FIFO_HOOKS_FAST off.
++	inline bool overlay = false;
++	inline constexpr uint32_t overlay_draw_step = 61; // prime: does not lock on to repeating draw patterns
++	inline uint32_t overlay_draw_tick = 0; // rsx::thread only
 +	// rsx::thread is between core_renderer::begin() and the end of the draw
 +	inline bool in_draw = false;
 +	// rsx::thread is inside the fb-bind lock phase (VirtualProtect attribution)
@@ -69558,6 +69570,8 @@ index 0000000..97105fd
 +		std::atomic<uint64_t> fb_ns{0};
 +		// begin() .. post_draw_hook() wall time of all draws (ns)
 +		std::atomic<uint64_t> draw_ns{0};
++		// draws measured into draw_ns (all of them with enabled, one in overlay_draw_step with overlay)
++		std::atomic<uint64_t> draw_timed{0};
 +		std::atomic<uint64_t> vtx_cache_req{0}, vtx_cache_miss{0}, prog_lookups{0}, prog_elided{0};
 +		// VKGSRender::flush_command_queue
 +		std::atomic<uint64_t> flushes{0}, hard_syncs{0}, flush_ns{0};

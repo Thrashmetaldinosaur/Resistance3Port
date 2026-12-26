@@ -611,7 +611,8 @@ namespace
 
 		apply_pacing();
 
-		r2prof::enabled = penv_bool("R2_RSX_PROF") == 1 || s_prof_overlay;
+		r2prof::enabled = penv_bool("R2_RSX_PROF") == 1;
+		r2prof::overlay = s_prof_overlay;
 		r2prof::census_on = r2prof::enabled && penv_bool("R2_RSX_CENSUS") == 1; // R2PORT round 9
 
 		std::printf("[r2rsx] perf: cpu %s%s (%d threads, %.1f cores), shader compilers %d, MTRSX %d, async tex %d, "
@@ -1332,28 +1333,28 @@ extern "C" void r2port_rsx_guest_call(u32 opd, u32 arg)
 	s_intr_cv.notify_one();
 }
 
-// R3PORT PC features: the F3 performance overlay (project/r3_pcfeat.cpp) turns the r2prof
-// counters on while it is shown and samples them. R2_RSX_PROF keeps them on regardless.
+// R3PORT PC features: the F3 performance overlay (project/r3_pcfeat.cpp) turns the few r2prof counters it
+// shows on while it is visible (r2prof::overlay) and samples them. The full set needs R2_RSX_PROF=1.
 extern "C" void r2rsx_prof_enable(int on)
 {
 	s_prof_overlay = on != 0;
-	r2prof::enabled = s_prof_overlay || penv_bool("R2_RSX_PROF") == 1;
-	r2prof::census_on = r2prof::enabled && penv_bool("R2_RSX_CENSUS") == 1; // R2PORT round 9
+	r2prof::overlay = s_prof_overlay;
 }
 
 // Deltas since the previous call: RSX frames, draws per frame and average draw time (us,
 // begin() .. end of draw on the RSX thread). Returns 0 when there was no frame in between.
 extern "C" int r2rsx_prof_sample(double* frames, double* draws_per_frame, double* us_per_draw)
 {
-	static uint64_t lf = 0, ld = 0, ln = 0;
+	static uint64_t lf = 0, ld = 0, ln = 0, lt = 0;
 	const uint64_t f = r2prof::g.frames.load(std::memory_order_relaxed);
 	const uint64_t d = r2prof::g.draws.load(std::memory_order_relaxed);
 	const uint64_t n = r2prof::g.draw_ns.load(std::memory_order_relaxed);
-	const uint64_t df = f - lf, dd = d - ld, dn = n - ln;
-	lf = f; ld = d; ln = n;
+	const uint64_t t = r2prof::g.draw_timed.load(std::memory_order_relaxed);
+	const uint64_t df = f - lf, dd = d - ld, dn = n - ln, dt = t - lt;
+	lf = f; ld = d; ln = n; lt = t;
 	if (frames) *frames = static_cast<double>(df);
 	if (draws_per_frame) *draws_per_frame = df ? static_cast<double>(dd) / df : 0.0;
-	if (us_per_draw) *us_per_draw = dd ? static_cast<double>(dn) / dd / 1000.0 : 0.0;
+	if (us_per_draw) *us_per_draw = dt ? static_cast<double>(dn) / dt / 1000.0 : 0.0;
 	return df != 0;
 }
 
