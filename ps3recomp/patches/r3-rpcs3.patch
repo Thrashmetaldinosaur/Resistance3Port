@@ -38948,10 +38948,10 @@ index 0000000..daeaeb3
 +}
 diff --git a/rpcs3/Emu/RSX/VK/VKR2Upscaler.cpp b/rpcs3/Emu/RSX/VK/VKR2Upscaler.cpp
 new file mode 100644
-index 0000000..7527c30
+index 0000000..4134810
 --- /dev/null
 +++ b/rpcs3/Emu/RSX/VK/VKR2Upscaler.cpp
-@@ -0,0 +1,14135 @@
+@@ -0,0 +1,14357 @@
 +// R2PORT: Resistance 2 port addition (not upstream RPCS3). See VKR2Upscaler.h.
 +//
 +// How it works (all inert unless RSX_FSR=1/2/4; 4 = Intel XeSS, VKR2XeSS.cpp, FSR 3.1 fallback):
@@ -39589,6 +39589,12 @@ index 0000000..7527c30
 +		// reading up to 32 + 64 whole palettes per skinned draw. Same pairs and trust. 2 also computes the full distance
 +		// of every rejected copy and counts the wrong rejections (0 expected).
 +		u32 om_pal_sig = 1;
++		// RSX_DLSS_OBJMV_PAIR_FAST (default 1; 0 = off, 2 = check): what the pair searches of a skinned draw read from every
++		// previous occurrence (the 12 coarse palette sums, the per-instance transform constants) is laid side by side once
++		// per frame and key instead of being fetched from each occurrence's entry, constants and signature, and a palette's
++		// signature is kept for the next frame, where it is the previous one. Same pairs and trust; 2 also runs the old
++		// searches and counts the differences (0 expected).
++		u32 om_pair_fast = 1;
 +		// RSX_AA_OBJMV_DEFER_SPEC (default 1; 0 = off): a command buffer closing with deferred draws (RSX_AA_OBJMV_DEFER)
 +		// copies their constants to spare history slots; the late starts among them keep the copy, so they have their own
 +		// velocity next frame. RSX_AA_OBJMV_DEFER_HIST alone only covered the flip's command buffer (R2 1120 19:06 run.log:
@@ -39974,6 +39980,7 @@ index 0000000..7527c30
 +		if (const char* e = std::getenv("RSX_DLSS_OBJMV_DEFORM_SUBRANGE"); e && *e) r.om_subrange = std::atoi(e) != 0;
 +		if (const char* e = std::getenv("RSX_DLSS_OBJMV_PAIR_NEAREST"); e && *e) r.om_pair_near = static_cast<u32>(std::clamp(std::atoi(e), 0, 64));
 +		if (const char* e = std::getenv("RSX_DLSS_OBJMV_PAL_SIG"); e && *e) r.om_pal_sig = static_cast<u32>(std::clamp(std::atoi(e), 0, 2));
++		if (const char* e = std::getenv("RSX_DLSS_OBJMV_PAIR_FAST"); e && *e) r.om_pair_fast = static_cast<u32>(std::clamp(std::atoi(e), 0, 2));
 +		if (const char* e = std::getenv("RSX_AA_OBJMV_DEFER_SPEC"); e && *e) r.om_late_spec = *e != '0';
 +		if (const char* e = std::getenv("RSX_AA_STATIC_SNAP"); e && *e) r.static_snap = std::atoi(e) != 0;
 +		if (const char* e = std::getenv("RSX_AA_STATIC_SNAP_PX"); e && *e) r.static_snap_px = std::clamp(static_cast<float>(std::atof(e)), 0.f, 1.f);
@@ -42651,6 +42658,7 @@ index 0000000..7527c30
 +		u32 om_np_checked = 0, om_np_clear = 0, om_np_repaired = 0, om_np_trust = 0, om_np_far = 0, om_np_ambig = 0; // RSX_DLSS_OBJMV_NEAREST_PAIR
 +		u32 om_sway_frame = 0, om_sway_runs = 0, om_sway_chk = 0; // RSX_DLSS_OBJMV_SWAY: probe checks this frame (bounded) / per log window
 +		u32 om_pn_checked = 0, om_pn_repaired = 0, om_pn_static = 0; // RSX_DLSS_OBJMV_PAIR_NEAREST
++		u64 om_pf_wrong = 0, om_pf_checked = 0; // RSX_DLSS_OBJMV_PAIR_FAST=2: searches that differ from the old ones
 +		u64 om_ps_reject = 0, om_ps_full = 0, om_ps_wrong = 0; // RSX_DLSS_OBJMV_PAL_SIG: copies rejected / compared in full / (=2) wrongly rejected
 +		u32 vote_fail_logged = 0;
 +		// RSX_AA_CAMERA_EXACT (since the last fps line, except ex_proven)
@@ -43048,6 +43056,23 @@ index 0000000..7527c30
 +		struct sig_ref { u32 gen = 0, i = 0; };
 +		std::vector<sig_ref> sig_of; // per prev_F entry: its signature in sig (RSX_DLSS_OBJMV_PAL_SIG)
 +		std::vector<om_pal_sig> sig;
++		// RSX_DLSS_OBJMV_PAIR_FAST. A run = the occurrences of one key base in 'list'; its tables are found at the index of
++		// its count and belong to the frame when gen matches
++		std::vector<om_pal_sig> sig_next;  // this frame's palettes: 'sig' after the flip
++		std::vector<sig_ref> sig_of_next;
++		struct coarse { double c[12], mag, pad; };
++		std::vector<coarse> lc;            // parallel to list: om_pal_sig::c / mag of the occurrence (mag NaN: read it all)
++		struct run_x
++		{
++			u32 lc_gen = 0;                // lc is filled
++			u32 xf_gen = 0, xf = 0, reg = 0, m = 0; // xf / xreg offsets, constants per occurrence
++			u32 have_gen = 0, have_to = 0; // ordinals past the first gap looked up so far
++			u64 have = 0;                  // ... those that exist
++			const vp_info* prog = nullptr;
++		};
++		std::vector<run_x> rx;             // parallel to list
++		std::vector<float> xf;             // per occurrence: { comparable, branch bits, -, - }, then m constants
++		std::vector<u16> xreg;
 +		u64 proj_hits = 0, proj_miss = 0, occ_hits = 0, occ_miss = 0;
 +	};
 +	om_cache_t g_omc;
@@ -43059,12 +43084,26 @@ index 0000000..7527c30
 +		{
 +			for (auto& x : c.p) x.gen = 0;
 +			for (auto& x : c.sig_of) x.gen = 0;
++			for (auto& x : c.sig_of_next) x.gen = 0;
++			for (auto& x : c.rx) x = {};
 +			c.gen = 1;
 +		}
 +		c.occ[0].clear();
 +		c.occ[1].clear();
 +		c.list.clear();
 +		c.sig.clear();
++		c.sig.swap(c.sig_next);
++		c.sig_of.swap(c.sig_of_next);
++		c.xf.clear();
++		c.xreg.clear();
++	}
++
++	// RSX_DLSS_OBJMV_PAIR_FAST: the tables of the run whose count is at list[at]
++	om_cache_t::run_x& om_run(u32 at)
++	{
++		auto& c = g_omc;
++		if (c.rx.size() < c.list.size()) c.rx.resize(c.list.size());
++		return c.rx[at];
 +	}
 +
 +	// The screen transform of last frame's camera (om_pick_nearest's Sp)
@@ -43148,6 +43187,19 @@ index 0000000..7527c30
 +					return true;
 +				}
 +				if (k == n && n < 64) return false; // the run ended at the first missing ordinal
++				if (k < 64 && r2cfg().om_pair_fast)
++				{
++					auto& r = om_run(off - 1);
++					if (r.have_gen != g_omc.gen)
++					{
++						r.have_gen = g_omc.gen;
++						r.have_to = n;
++						r.have = 0;
++					}
++					while (r.have_to < k)
++						if (map.find(mix64(base, ++r.have_to), false)) r.have |= 1ull << r.have_to;
++					if (!((r.have >> k) & 1)) return false;
++				}
 +			}
 +			const u32* qq = map.find(mix64(base, k), false);
 +			if (!qq) return false;
@@ -44001,8 +44053,12 @@ index 0000000..7527c30
 +	// RSX_DLSS_OBJMV_GUARD_TRUST: e's pair (e.prev) is clearly the nearest previous occurrence of its key by dist (as
 +	// om_pair_nearest's): every other occurrence is at least 4x farther. One with exactly the pair's distance is the same
 +	// object drawn again (identical constants), not a rival.
-+	template <typename Dist>
-+	bool om_clear_pair(const mvp_entry& e, Dist&& dist)
++	// es (RSX_DLSS_OBJMV_PAIR_FAST): returns the signature of e's palette, nullptr: dist is not a palette distance.
++	const om_cache_t::coarse* om_run_coarse(const om_occ& oc, const vp_info* prog);
++	double om_coarse_l1(const om_pal_sig& a, const om_cache_t::coarse& b);
++	struct om_no_sig { const om_pal_sig* operator()() const { return nullptr; } };
++	template <typename Dist, typename Es = om_no_sig>
++	bool om_clear_pair(const mvp_entry& e, Dist&& dist, Es&& es = {})
 +	{
 +		auto& st = g_r2;
 +		if (e.loose || !e.kbase || e.prev >= st.prev_F.e.size()) return false;
@@ -44010,16 +44066,28 @@ index 0000000..7527c30
 +		if (!(d1 >= 0) || !std::isfinite(d1)) return false;
 +		const double bound = d1 * 4.0;
 +		const om_occ oc(0, st.om_prev, e.kbase);
-+		u32 q;
-+		for (u32 k = 0; k < 64; ++k)
++		const auto search = [&](const om_pal_sig* sig) -> bool
 +		{
-+			if (!oc.at(k, q)) break;
-+			if (q == e.prev || q >= st.prev_F.e.size()) continue;
-+			const double d = dist(st.prev_F.e[q], bound);
-+			if (d < 0 || d == d1) continue;
-+			if (d < bound) return false;
-+		}
-+		return true;
++			const om_cache_t::coarse* const lc = sig ? om_run_coarse(oc, e.prog) : nullptr;
++			u32 q;
++			for (u32 k = 0; k < 64; ++k)
++			{
++				if (!oc.at(k, q)) break;
++				if (q == e.prev || q >= st.prev_F.e.size()) continue;
++				if (lc && k < oc.n && om_coarse_l1(*sig, lc[k]) >= bound)
++				{
++					st.om_ps_reject++;
++					continue;
++				}
++				const double d = dist(st.prev_F.e[q], bound);
++				if (d < 0 || d == d1) continue;
++				if (d < bound) return false;
++			}
++			return true;
++		};
++		const bool r = search(oc.n > 1 ? es() : nullptr);
++		if (r2cfg().om_pair_fast == 2 && ++st.om_pf_checked && r != search(nullptr)) st.om_pf_wrong++;
++		return r;
 +	}
 +
 +	// L1 distance of two bone palettes (the same per-element double math as the scalar loop it replaced; SSE2, two
@@ -44116,11 +44184,61 @@ index 0000000..7527c30
 +		return c.sig[x.i];
 +	}
 +
++	// RSX_DLSS_OBJMV_PAIR_FAST: the slot for the signature of this frame's entry i. After the flip it is the signature of
++	// previous-frame entry i (same constants, same program). Valid until the next call.
++	om_pal_sig& om_next_pal_sig(u32 i)
++	{
++		auto& c = g_omc;
++		if (c.sig_of_next.size() <= i) c.sig_of_next.resize(std::max<usz>(i + 1, g_r2.cur_F.e.size()));
++		c.sig_of_next[i] = { c.gen + 1, static_cast<u32>(c.sig_next.size()) };
++		return c.sig_next.emplace_back();
++	}
++
++	// RSX_DLSS_OBJMV_PAIR_FAST: the coarse sums of a run's occurrences side by side (another program's: NaN, compared by the
++	// caller's dist)
++	const om_cache_t::coarse* om_run_coarse(const om_occ& oc, const vp_info* prog)
++	{
++		if (!oc.cached || !oc.n) return nullptr;
++		auto& c = g_omc;
++		auto& r = om_run(oc.off - 1);
++		if (c.lc.size() < c.list.size()) c.lc.resize(c.list.size());
++		if (r.lc_gen != c.gen)
++		{
++			r.lc_gen = c.gen;
++			const auto& pf = g_r2.prev_F;
++			for (u32 k = 0; k < oc.n; ++k)
++			{
++				const u32 q = c.list[oc.off + k];
++				auto& x = c.lc[oc.off + k];
++				if (q < pf.e.size() && pf.e[q].prog == prog)
++				{
++					const om_pal_sig& s = om_prev_pal_sig(q);
++					std::memcpy(x.c, s.c, sizeof(x.c));
++					x.mag = s.mag;
++				}
++				else x.mag = std::numeric_limits<double>::quiet_NaN();
++			}
++		}
++		return c.lc.data() + oc.off;
++	}
++
++	// The coarse lower bound of om_pal_sig_l1
++	inline double om_coarse_l1(const om_pal_sig& a, const om_cache_t::coarse& b)
++	{
++		const __m128d abs_mask = _mm_castsi128_pd(_mm_set1_epi64x(0x7fffffffffffffffll));
++		__m128d co[2] = {};
++		for (u32 i = 0; i < 12; i += 4)
++			for (u32 k = 0; k < 2; ++k)
++				co[k] = _mm_add_pd(co[k], _mm_and_pd(_mm_sub_pd(_mm_loadu_pd(a.c + i + k * 2), _mm_loadu_pd(b.c + i + k * 2)), abs_mask));
++		co[0] = _mm_add_pd(co[0], co[1]);
++		return _mm_cvtsd_f64(_mm_add_sd(co[0], _mm_unpackhi_pd(co[0], co[0]))) - 1e-12 * (a.mag + b.mag);
++	}
++
 +	// RSX_DLSS_OBJMV_PAIR_NEAREST (om_classify, exact-key pairs whose constants changed): re-pairs e with the closest
 +	// previous occurrence of its draw (r2om_pair_nearest, under half the ordinal pair's distance d0). True: identical
 +	// constants, static (camera motion); false: own motion, e.prev possibly re-paired.
-+	template <typename Dist>
-+	bool om_pair_nearest(mvp_entry& e, Dist&& dist, double d0)
++	template <typename Dist, typename Es = om_no_sig>
++	bool om_pair_nearest(mvp_entry& e, Dist&& dist, double d0, Es&& es = {})
 +	{
 +		auto& st = g_r2;
 +		if (!r2cfg().om_pair_near || !e.kbase || e.loose) return false;
@@ -44128,11 +44246,28 @@ index 0000000..7527c30
 +		st.om_pn_checked++;
 +		double bd = 0;
 +		const om_occ oc(0, st.om_prev, e.kbase);
-+		const s64 k = r2om_pair_nearest(e.occ, r2cfg().om_pair_near, d0, 0.5, [&](u32 o, double bound) -> double
++		const auto search = [&](const om_pal_sig* sig, double& out) -> s64
 +		{
-+			u32 q;
-+			return oc.at(o, q) && q < st.prev_F.e.size() ? dist(st.prev_F.e[q], bound) : -1.0;
-+		}, &bd);
++			const om_cache_t::coarse* const lc = sig ? om_run_coarse(oc, e.prog) : nullptr;
++			return r2om_pair_nearest(e.occ, r2cfg().om_pair_near, d0, 0.5, [&](u32 o, double bound) -> double
++			{
++				if (lc && o < oc.n)
++					if (const double lb = om_coarse_l1(*sig, lc[o]); lb >= bound)
++					{
++						st.om_ps_reject++;
++						return lb;
++					}
++				u32 q;
++				return oc.at(o, q) && q < st.prev_F.e.size() ? dist(st.prev_F.e[q], bound) : -1.0;
++			}, &out);
++		};
++		const s64 k = search(oc.n > 1 ? es() : nullptr, bd);
++		if (r2cfg().om_pair_fast == 2)
++		{
++			double bd2 = 0;
++			st.om_pf_checked++;
++			if (search(nullptr, bd2) != k || (k >= 0 && bd2 != bd)) st.om_pf_wrong++;
++		}
 +		if (k < 0) return false;
 +		u32 qk;
 +		if (!oc.at(static_cast<u32>(k), qk)) return false;
@@ -44157,7 +44292,7 @@ index 0000000..7527c30
 +		const float* a = st.cur_F.consts.data() + e.const_off;
 +		const om_occ oc(0, st.om_prev, e.kbase);
 +		st.om_np_checked++;
-+		const r2om_npick pk = r2om_nearest_pick(e.occ, 32, 4.0, [&](u32 k, double& l1, double& linf) -> int
++		const auto cand = [&](u32 k, double& l1, double& linf) -> int
 +		{
 +			u32 q;
 +			if (!oc.at(k, q)) return -1;
@@ -44178,7 +44313,76 @@ index 0000000..7527c30
 +				used++;
 +			}
 +			return used ? 1 : 0;
-+		});
++		};
++		// RSX_DLSS_OBJMV_PAIR_FAST: the same constants of the run's occurrences from one block, gathered once per frame. Two
++		// identical copies cannot be told apart, whatever the others are: the search ends there.
++		const auto fast = [&]() -> r2om_npick
++		{
++			auto& c = g_omc;
++			auto& r = om_run(oc.off - 1);
++			const u32 cap = std::min(oc.n, 32u);
++			if (r.xf_gen != c.gen)
++			{
++				r.xf_gen = c.gen;
++				r.prog = e.prog;
++				r.reg = static_cast<u32>(c.xreg.size());
++				for (const u16 x : rd)
++					if (x < 468 && !(row0 >= 0 && x >= static_cast<u32>(row0) && x < static_cast<u32>(row0) + 4)) c.xreg.push_back(x);
++				r.m = static_cast<u32>(c.xreg.size()) - r.reg;
++				r.xf = static_cast<u32>(c.xf.size());
++				c.xf.resize(c.xf.size() + usz{cap} * (r.m + 1) * 4);
++				float* o = c.xf.data() + r.xf;
++				for (u32 k = 0; k < cap && r.m; ++k, o += (r.m + 1) * 4)
++				{
++					const u32 q = c.list[oc.off + k];
++					o[0] = 0.f;
++					if (q >= st.prev_F.e.size() || st.prev_F.e[q].prog != e.prog) continue;
++					const auto& x = st.prev_F.e[q];
++					o[0] = 1.f;
++					o[1] = std::bit_cast<float>(static_cast<u32>(x.branch_bits));
++					const float* v = st.prev_F.consts.data() + x.const_off;
++					for (u32 j = 0; j < r.m; ++j) std::memcpy(o + 4 + j * 4, v + c.xreg[r.reg + j] * 4, 4 * sizeof(float));
++				}
++			}
++			if (!r.m) return {}; // no transform constant of its own: nothing comparable
++			alignas(16) thread_local float cur[468 * 4];
++			for (u32 j = 0; j < r.m; ++j) std::memcpy(cur + j * 4, a + c.xreg[r.reg + j] * 4, 4 * sizeof(float));
++			const float* const x0 = c.xf.data() + r.xf;
++			const __m128d abs_mask = _mm_castsi128_pd(_mm_set1_epi64x(0x7fffffffffffffffll));
++			u32 same = 0;
++			return r2om_nearest_pick(e.occ, 32, 4.0, [&](u32 k, double& l1, double& linf) -> int
++			{
++				if (k >= cap || same >= 2) return -1;
++				const float* v = x0 + usz{k} * (r.m + 1) * 4;
++				if (v[0] == 0.f || std::bit_cast<u32>(v[1]) != static_cast<u32>(e.branch_bits)) return 0;
++				v += 4;
++				__m128d mx = _mm_setzero_pd();
++				double sum = 0; // the additions in the order of 'cand': the same rounding
++				for (u32 j = 0; j < r.m * 4; j += 4)
++				{
++					const __m128 va = _mm_load_ps(cur + j), vb = _mm_loadu_ps(v + j);
++					const __m128d d0 = _mm_and_pd(_mm_sub_pd(_mm_cvtps_pd(va), _mm_cvtps_pd(vb)), abs_mask);
++					const __m128d d1 = _mm_and_pd(_mm_sub_pd(_mm_cvtps_pd(_mm_movehl_ps(va, va)), _mm_cvtps_pd(_mm_movehl_ps(vb, vb))), abs_mask);
++					mx = _mm_max_pd(mx, _mm_max_pd(d0, d1));
++					sum += _mm_cvtsd_f64(d0);
++					sum += _mm_cvtsd_f64(_mm_unpackhi_pd(d0, d0));
++					sum += _mm_cvtsd_f64(d1);
++					sum += _mm_cvtsd_f64(_mm_unpackhi_pd(d1, d1));
++				}
++				l1 = sum;
++				linf = _mm_cvtsd_f64(_mm_max_sd(mx, _mm_unpackhi_pd(mx, mx)));
++				if (sum == 0) same++;
++				return 1;
++			});
++		};
++		const bool use_fast = r2cfg().om_pair_fast && oc.cached && (om_run(oc.off - 1).xf_gen != g_omc.gen || om_run(oc.off - 1).prog == e.prog);
++		const r2om_npick pk = use_fast ? fast() : r2om_nearest_pick(e.occ, 32, 4.0, cand);
++		if (use_fast && r2cfg().om_pair_fast == 2)
++		{
++			const r2om_npick o = r2om_nearest_pick(e.occ, 32, 4.0, cand);
++			st.om_pf_checked++;
++			if (o.clear != pk.clear || (o.n >= 2) != (pk.n >= 2) || (o.clear && (o.best != pk.best || o.linf != pk.linf))) st.om_pf_wrong++;
++		}
 +		if (!pk.clear)
 +		{
 +			if (pk.n >= 2) st.om_np_ambig++;
@@ -44470,8 +44674,20 @@ index 0000000..7527c30
 +				if (std::memcmp(a + c * 4, b + c * 4, 4 * sizeof(float)) != 0)
 +				{
 +					// RSX_DLSS_OBJMV_PAIR_NEAREST: the palette of another instance (the draw order shifted)?
-+					om_pal_sig es;
++					om_pal_sig es_own;
++					om_pal_sig* esp = &es_own;
 +					bool es_done = false;
++					const auto es_make = [&]() -> const om_pal_sig*
++					{
++						if (!r2cfg().om_pair_fast || !r2cfg().om_pal_sig) return nullptr;
++						if (!es_done)
++						{
++							esp = &om_next_pal_sig(i);
++							om_pal_sign(*esp, a, e.prog->pal.data(), e.prog->pal.size());
++							es_done = true;
++						}
++						return esp;
++					};
 +					const mvp_entry* full_q = nullptr; // the last palette compared without a bound (the pair's: asked twice)
 +					double full_d = 0;
 +					const auto pal_dist = [&](const mvp_entry& q, double bound) -> double
@@ -44490,10 +44706,10 @@ index 0000000..7527c30
 +						}
 +						if (!es_done)
 +						{
-+							om_pal_sign(es, a, e.prog->pal.data(), e.prog->pal.size());
++							om_pal_sign(*esp, a, e.prog->pal.data(), e.prog->pal.size());
 +							es_done = true;
 +						}
-+						if (const double lb = om_pal_sig_l1(es, om_prev_pal_sig(static_cast<u32>(&q - st.prev_F.e.data())), bound); lb >= bound)
++						if (const double lb = om_pal_sig_l1(*esp, om_prev_pal_sig(static_cast<u32>(&q - st.prev_F.e.data())), bound); lb >= bound)
 +						{
 +							st.om_ps_reject++;
 +							if (sig == 2 && om_pal_l1(a, qb, e.prog->pal.data(), e.prog->pal.size(), bound) < bound) st.om_ps_wrong++;
@@ -44515,14 +44731,14 @@ index 0000000..7527c30
 +					else
 +					{
 +						if (om_pair_nearest(e, [&](const mvp_entry& q, double bound) -> double
-+							{ return q.prog == e.prog ? pal_dist(q, bound) : -1.0; }, pal_dist(ps, HUGE_VAL)))
++							{ return q.prog == e.prog ? pal_dist(q, bound) : -1.0; }, pal_dist(ps, HUGE_VAL), es_make))
 +							return;
 +						e.om |= om_skin;
 +					}
 +					// the old palette-based trust (also for a nearest pair not trusted by its transform: camera rows unknown,
 +					// a time / eye constant among the direct reads)
 +					if (r2cfg().om_trust && om_clear_pair(e, [&](const mvp_entry& q, double bound) -> double
-+						{ return q.prog == e.prog ? pal_dist(q, bound) : -1.0; }))
++						{ return q.prog == e.prog ? pal_dist(q, bound) : -1.0; }, es_make))
 +					{
 +						e.om_trust = true;
 +						e.om_trust_chk = true;
@@ -45136,6 +45352,7 @@ index 0000000..7527c30
 +	}
 +
 +	u64 om_lane_fp(u32 ei);
++	bool om_cpu_timed(); // the clock reads around every lane job only feed the [pipe-split] / [rec-defer] lines
 +
 +	// The inline code of r2aa_on_draw (prediction, then the classification of an unpredicted draw)
 +	void om_lane_job(u32 ei, bool hint)
@@ -45144,7 +45361,7 @@ index 0000000..7527c30
 +		if (auto& L = g_lane; L.ps.on)
 +		{
 +			// RSX_PIPE_SPLIT: the entry's loose key + ordinal and its constant capture, in r2aa_on_draw's order
-+			const auto t0 = std::chrono::steady_clock::now();
++			const auto t0 = om_cpu_timed() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 +			auto& J = L.ps;
 +			auto& st = g_r2;
 +			auto& e = f.e[ei];
@@ -45159,7 +45376,7 @@ index 0000000..7527c30
 +			}
 +			om_capture(f, e, J.pi, J.consts, J.reuse, J.xgen);
 +			if (L.mode == 2) L.fp = om_lane_fp(ei); // the classification's inputs, as the kick takes them without the split
-+			L.ps_ns.fetch_add(static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count()),
++			if (om_cpu_timed()) L.ps_ns.fetch_add(static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count()),
 +				std::memory_order_relaxed);
 +		}
 +		om_finds ofh;
@@ -45200,13 +45417,15 @@ index 0000000..7527c30
 +		for (;;)
 +		{
 +			u32 p = L.posted.load(std::memory_order_acquire);
-+			auto t0 = std::chrono::steady_clock::now();
++			std::chrono::steady_clock::time_point t0{}; // the idle time counts from the first look at the clock: none for a job that comes at once
 +			for (u32 n = 1; p == seen; ++n)
 +			{
 +				om_lane_pause();
 +				p = L.posted.load(std::memory_order_acquire);
 +				if (p != seen || (n & 255)) continue;
-+				const auto idle = std::chrono::steady_clock::now() - t0;
++				const auto t = std::chrono::steady_clock::now();
++				if (t0 == std::chrono::steady_clock::time_point{}) t0 = t;
++				const auto idle = t - t0;
 +#ifdef _WIN32
 +				if (raised && idle >= std::chrono::microseconds(20))
 +				{
@@ -45233,9 +45452,9 @@ index 0000000..7527c30
 +				raised = true;
 +			}
 +#endif
-+			const auto w0 = std::chrono::steady_clock::now();
++			const auto w0 = om_cpu_timed() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 +			om_lane_job(L.job_i, L.job_hint);
-+			L.work_ns.fetch_add(static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - w0).count()),
++			if (om_cpu_timed()) L.work_ns.fetch_add(static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - w0).count()),
 +				std::memory_order_relaxed);
 +			L.done.store(p, std::memory_order_release);
 +		}
@@ -45304,7 +45523,8 @@ index 0000000..7527c30
 +		if (L.done.load(std::memory_order_acquire) != L.seq)
 +		{
 +			r2prof::scope_x r2_lj(r2prof::lj_ns); // R3PORT: R2_RSX_PROF draw split
-+			const auto t0 = std::chrono::steady_clock::now();
++			const bool timed = om_cpu_timed();
++			const auto t0 = timed ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 +			if (u32 c = L.seq - 1; L.steal == 1 && L.claimed.compare_exchange_strong(c, L.seq, std::memory_order_acq_rel))
 +			{
 +				// RSX_LANE_STEAL: the helper has not started it: run it here, as RSX_RECORD_DEFER=0 does (running is
@@ -45314,14 +45534,14 @@ index 0000000..7527c30
 +				L.done.store(L.seq, std::memory_order_release);
 +				L.stolen++;
 +				if (r2prof::enabled) [[unlikely]] r2prof::addx(r2prof::lj_steal);
-+				L.stolen_ns += static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
++				if (timed) L.stolen_ns += static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
 +			}
 +			else
 +			{
 +				while (L.done.load(std::memory_order_acquire) != L.seq) om_lane_pause();
 +				L.waited++;
 +				if (r2prof::enabled) [[unlikely]] r2prof::addx(r2prof::lj_wait);
-+				L.wait_ns += static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
++				if (timed) L.wait_ns += static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
 +			}
 +		}
 +		L.running = false;
@@ -48285,7 +48505,9 @@ index 0000000..7527c30
 +					r2log("objmv pairing by nearest constants (RSX_DLSS_OBJMV_PAIR_NEAREST=%u): %u changed skinned / non-affine pairs checked, %u re-paired with another occurrence (%u identical: static); late-start copies at command buffer ends %u, kept %u (RSX_AA_OBJMV_DEFER_SPEC=%d)",
 +						r2cfg().om_pair_near, st.om_pn_checked, st.om_pn_repaired, st.om_pn_static, o.t_late_spec, o.t_late_promo, r2cfg().om_late_spec ? 1 : 0);
 +				st.om_pn_checked = st.om_pn_repaired = st.om_pn_static = 0;
-+				if (r2cfg().om_pal_sig && (st.om_ps_reject || st.om_ps_full))
++				if (r2cfg().om_pair_fast == 2)
++				r2log("objmv pair searches (RSX_DLSS_OBJMV_PAIR_FAST=2): %llu searches checked, %llu differ from the old ones", static_cast<unsigned long long>(st.om_pf_checked), static_cast<unsigned long long>(st.om_pf_wrong));
++			if (r2cfg().om_pal_sig && (st.om_ps_reject || st.om_ps_full))
 +					r2log("objmv palette signatures (RSX_DLSS_OBJMV_PAL_SIG=%u): %llu bone palettes rejected by signature, %llu compared in full, %llu wrong rejections (only checked with 2)",
 +						r2cfg().om_pal_sig, static_cast<unsigned long long>(st.om_ps_reject), static_cast<unsigned long long>(st.om_ps_full), static_cast<unsigned long long>(st.om_ps_wrong));
 +				st.om_ps_reject = st.om_ps_full = st.om_ps_wrong = 0;
