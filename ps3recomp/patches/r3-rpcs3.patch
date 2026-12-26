@@ -27305,10 +27305,10 @@ index 0000000..d9b6d17
 +}
 diff --git a/rpcs3/Emu/RSX/VK/VKR2FrameGen.cpp b/rpcs3/Emu/RSX/VK/VKR2FrameGen.cpp
 new file mode 100644
-index 0000000..988bf7c
+index 0000000..02c7581
 --- /dev/null
 +++ b/rpcs3/Emu/RSX/VK/VKR2FrameGen.cpp
-@@ -0,0 +1,3034 @@
+@@ -0,0 +1,3043 @@
 +// R2PORT: Resistance 2/3 port addition (not upstream RPCS3).
 +// Frame generation, two backends:
 +//  * NVIDIA DLSS Frame Generation through Streamline (manual hooking): sl.interposer.dll is loaded at run time
@@ -27456,6 +27456,12 @@ index 0000000..988bf7c
 +		// (or one not started yet): Reflex then slept the game thread for the GPU time on top of the frame (ported from R2).
 +		int reflex_ids = 1;
 +		bool reflex_sleep = true; // R?_DLSS_FG_REFLEX_SLEEP=0: Reflex markers only, no slReflexSleep (A/B)
++		// R?_DLSS_FG_REFLEX_KEEP (default 1; 0 = old): while DLSS-G generates frames, slReflexSleep runs every game frame, also
++		// where R3_REFLEX_SLEEP_AUTO would skip it. DLSS-G needs it: about 40 frames after the last call it fell back to one
++		// rendered frame per 24-25 ms (its inputs fence came 25 ms after the present instead of 2 ms), the game thread's waits
++		// dropped to 0, the skip ended with a 10-20 ms sleep, and 40 frames later it started over (R3 Haven barn fight: 6 slow
++		// frames of every 44; without any sleep call all of them).
++		bool reflex_keep = true;
 +		// RSX_DLSS_MV_DILATE (as R2): DLSS-G gets 3x3 nearest-depth dilated motion vectors (flagged motionVectorsDilated), so
 +		// thin alpha-tested foliage and silhouettes carry their own motion instead of the surface behind them. 1: only at depth
 +		// edges (nearest neighbour > 5% nearer), 2: every pixel, 0: off (old). FSR 3 keeps the vectors as rendered.
@@ -27507,6 +27513,8 @@ index 0000000..988bf7c
 +			if (r.cam_ident || r.depth_sep != 40.f) std::fprintf(stderr, "[fg-vk] DLSS_FG_CAM_IDENT=%d DLSS_FG_DEPTH_SEP=%.1f\n", r.cam_ident ? 1 : 0, r.depth_sep);
 +			r.reflex_ids = penv_int("DLSS_FG_REFLEX_IDS", 1) != 0 ? 1 : 0;
 +			r.reflex_sleep = penv_int("DLSS_FG_REFLEX_SLEEP", 1) != 0;
++			r.reflex_keep = penv_int("DLSS_FG_REFLEX_KEEP", 1) != 0;
++			if (r.want && !r.reflex_keep) std::fprintf(stderr, "[fg-vk] DLSS_FG_REFLEX_KEEP=0 (R3_REFLEX_SLEEP_AUTO also skips the sleep with DLSS-G on)\n");
 +			if (r.want && (!r.reflex_ids || !r.reflex_sleep))
 +				std::fprintf(stderr, "[fg-vk] DLSS_FG_REFLEX_IDS=%d DLSS_FG_REFLEX_SLEEP=%d\n", r.reflex_ids, r.reflex_sleep ? 1 : 0);
 +			if (const char* e = std::getenv("RSX_DLSS_MV_DILATE")) r.mv_dilate = std::clamp(std::atoi(e), 0, 2);
@@ -30270,7 +30278,8 @@ index 0000000..988bf7c
 +		id = f.sim_id;
 +	}
 +	sl::FrameToken* tok = nullptr;
-+	if (fgcfg().reflex_sleep && !r2pc_reflex_skip() && g_sl.fn_token(tok, &id) == sl::Result::eOk && tok) // R3_REFLEX_SLEEP_AUTO
++	const bool skip = r2pc_reflex_skip() && !(fgcfg().reflex_keep && g_r2fg_active > 0);
++	if (fgcfg().reflex_sleep && !skip && g_sl.fn_token(tok, &id) == sl::Result::eOk && tok) // R3_REFLEX_SLEEP_AUTO
 +	{
 +		const double t0 = r2fgdiag::on() ? r2fgdiag::now_ms() : 0.0;
 +		g_sl.fn_r_sleep(*tok);
