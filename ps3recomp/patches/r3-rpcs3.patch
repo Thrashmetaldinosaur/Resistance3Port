@@ -7410,14 +7410,16 @@ index 8452579..6a46cc6 100644
  
  				auto convert = [](u32 input) -> u16
 diff --git a/rpcs3/Emu/RSX/NV47/HW/nv406e.cpp b/rpcs3/Emu/RSX/NV47/HW/nv406e.cpp
-index 7cb1137..fd4dccc 100644
+index 7cb1137..924f546 100644
 --- a/rpcs3/Emu/RSX/NV47/HW/nv406e.cpp
 +++ b/rpcs3/Emu/RSX/NV47/HW/nv406e.cpp
-@@ -3,22 +3,111 @@
+@@ -3,22 +3,169 @@
  #include "nv47_sync.hpp"
  
  #include "Emu/RSX/RSXThread.h"
 +#include "Emu/RSX/port_rsx_stall.h"
++#include "Emu/RSX/port_diag.h"
++#include "Emu/RSX/port_prof.h"
 +#include "../../../../../../../include/ps3emu/port_hitch.h" // R3_LABEL_BUBBLE_DIAG
  #include "Emu/system_config.h"
  
@@ -7505,6 +7507,62 @@ index 7cb1137..fd4dccc 100644
 +			}
 +		}
 +
++		// R3_SEMWAIT_PASS (default 1, 0 = off; needs R3_FRAME_LABEL_FAST=1): an acquire that finds queued labels waits for
++		// their reports only until it passes. The blocking drain waited for the GPU to finish every report in front of the
++		// newest label (heavy Haven: 2 ms per frame, 4 ms with frame generation) even when the SPU stored the awaited
++		// value a moment later. Leaving early is R3_FRAME_LABEL_FAST=1's rule (value there, no queued release to this
++		// label) applied at any time of the wait; labels still land in order behind their own reports.
++		static bool r3_semwait_pass()
++		{
++			static const bool on = []
++			{
++				const char* e = std::getenv("R3_SEMWAIT_PASS");
++				return !(e && e[0] == '0') && r3_frame_label_fast() == 1;
++			}();
++			return on;
++		}
++
++		static void r3_drain_or_pass(context* ctx, u32 addr, u32 arg)
++		{
++			auto rsx = RSX(ctx);
++			const auto& sema = vm::_ref<RsxSemaphore>(addr);
++			static u64 s_n = 0, s_pass = 0, s_us = 0, s_t0 = 0; // rsx::thread only
++			const u64 t0 = get_system_time();
++			u64 now = t0;
++			bool pass = false;
++			rsx->zcull().r2_hint_newest(rsx, r2prof::zh_label);
++			while (true)
++			{
++				rsx->r2_poll_deferred_labels(false);
++				if (!rsx->r2_has_deferred_labels()) break;
++				if (sema == arg && !r3_label_queued(ctx, addr))
++				{
++					pass = true;
++					break;
++				}
++				now = get_system_time();
++				if (now - t0 >= 5'000 || rsx->test_stopped())
++				{
++					rsx->r2_poll_deferred_labels(true);
++					break;
++				}
++				utils::spin_on_cacheline_once(vm::_ref<atomic_t<RsxSemaphore>>(addr), sema, 10);
++			}
++			if (!port_diag()) return;
++			now = get_system_time();
++			s_n++;
++			s_pass += pass;
++			s_us += now - t0;
++			if (!s_t0) s_t0 = now;
++			else if (now - s_t0 >= 5'000'000) // PORT_DIAG=1
++			{
++				std::fprintf(stderr, "[semwait-pass] 5 s: %llu acquires behind queued labels, %llu passed before the labels landed, %llu us each\n",
++					static_cast<unsigned long long>(s_n), static_cast<unsigned long long>(s_pass), static_cast<unsigned long long>(s_us / s_n));
++				s_n = s_pass = s_us = 0;
++				s_t0 = now;
++			}
++		}
++
  		void set_reference(context* ctx, u32 /*reg*/, u32 arg)
  		{
  			RSX(ctx)->sync();
@@ -7525,7 +7583,7 @@ index 7cb1137..fd4dccc 100644
  		}
  
  		void semaphore_acquire(context* ctx, u32 /*reg*/, u32 arg)
-@@ -38,8 +127,30 @@ namespace rsx
+@@ -38,8 +185,31 @@ namespace rsx
  			RSX(ctx)->last_sema_cmd = RSX(ctx)->fifo_ctrl->get_pos() - 4;
  			RSX(ctx)->last_sema_addr = addr;
  
@@ -7538,7 +7596,8 @@ index 7cb1137..fd4dccc 100644
 +			if (RSX(ctx)->r2_has_deferred_labels() &&
 +				!(r3_frame_label_fast() == 1 && sema == arg && !r3_label_queued(ctx, addr)))
 +			{
-+				RSX(ctx)->r2_poll_deferred_labels(true);
++				if (r3_semwait_pass()) r3_drain_or_pass(ctx, addr, arg);
++				else RSX(ctx)->r2_poll_deferred_labels(true);
 +			}
 +
 +			// R3_SEMFIX: an SPU clear of this label that a late RSX release overwrote counts as landed
@@ -7556,7 +7615,7 @@ index 7cb1137..fd4dccc 100644
  				// Flip semaphore doesnt need wake-up delay
  				if (addr != ctx->fw.label_addr + 0x10)
  				{
-@@ -49,13 +160,39 @@ namespace rsx
+@@ -49,13 +219,39 @@ namespace rsx
  
  				return;
  			}
@@ -7600,7 +7659,7 @@ index 7cb1137..fd4dccc 100644
  
  			while (sema != arg)
  			{
-@@ -71,6 +208,46 @@ namespace rsx
+@@ -71,6 +267,46 @@ namespace rsx
  					break;
  				}
  
@@ -7647,7 +7706,7 @@ index 7cb1137..fd4dccc 100644
  				if (const auto tdr = static_cast<u64>(g_cfg.video.driver_recovery_timeout))
  				{
  					const u64 current = get_system_time();
-@@ -89,6 +266,15 @@ namespace rsx
+@@ -89,6 +325,15 @@ namespace rsx
  					{
  						// If longer than driver timeout force exit
  						rsx_log.error("nv406e::semaphore_acquire has timed out. semaphore_address=0x%X", addr);
@@ -7663,7 +7722,7 @@ index 7cb1137..fd4dccc 100644
  						break;
  					}
  				}
-@@ -106,6 +292,14 @@ namespace rsx
+@@ -106,6 +351,14 @@ namespace rsx
  				utils::spin_on_cacheline_once(atomic_sema, sema, 100);
  			}
  
@@ -7678,7 +7737,7 @@ index 7cb1137..fd4dccc 100644
  			RSX(ctx)->fifo_wake_delay();
  			RSX(ctx)->performance_counters.idle_time += (get_system_time() - start);
  		}
-@@ -146,6 +340,24 @@ namespace rsx
+@@ -146,6 +399,24 @@ namespace rsx
  				arg = 1;
  			}
  
