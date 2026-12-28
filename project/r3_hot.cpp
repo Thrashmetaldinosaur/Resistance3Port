@@ -783,6 +783,20 @@ int g_fr_on = 0;
 FaRing g_fr_vis[kNwEnt], g_fr_ref[kNwEnt];
 std::atomic<long long> g_fr_pairs{0};
 
+/* ---- R3_OCC_FLARE_OVER (default 1; 0 = off) -----------------------------------------------------------------------
+   The glow of the sun (and the other glare quads of func_00848D50) blinked off for single frames with DLSS / FSR /
+   XeSS (Haven Ridge: the sun over the horizon, several times a second). It has its own table, not the light records
+   above: entry = [[0x00FF4200] + 0x17F4] + 0x22 * id, reference index u16 +8+2*set, visible index u16 +0x10+2*set,
+   ids = the low 12 bits of the u16 list [0x00FF4204] + 0x6F4 (count at +0x6F0). Brightness (loc_0084956C) =
+   vis / max(ref, 1), but 0 when vis > ref: on the console both probes draw the same box, so more visible than
+   reference pixels cannot happen. Here the visible probe is depth tested and gets the jitter shift of the depth copy
+   it tests against (RSX_AA_OCC_JITTER), the reference probe has no depth test and does not, so in some jitter
+   phases the visible box covers a pixel or two more (116 of 115) and the glow is gone for that frame. Both counts
+   are averaged over the jitter cycle like the light records' probes, and visible is capped at the reference. */
+int g_fo_on = 0;
+FaRing g_fo_vis[kNwEnt], g_fo_ref[kNwEnt];
+std::atomic<long long> g_fo_pairs{0}, g_fo_over{0};
+
 /* frames in one jitter cycle (2..64) when the average applies now, else 0 */
 int fa_window()
 {
@@ -891,6 +905,28 @@ void ft_trace(int32_t b, uint32_t cap, uint32_t gen, uint32_t frame, uint32_t fl
     }
 }
 
+/* R3_OCC_FLARE_OVER: the glare quads' reference / visible probes of set b (this evaluation only) */
+void fo_pairs(int32_t b, uint32_t cap, uint32_t gen, uint32_t frame, uint32_t flags, int n)
+{
+    if (b >= 4 || !span_ok(0x00FF4200u, 8)) return;
+    const uint32_t obj = ld_be32(0x00FF4200u), lst = ld_be32(0x00FF4204u);
+    if (!obj || !lst || !span_ok(obj + 0x17F4, 4) || !span_ok(lst + 0x6F0, 4)) return;
+    const uint32_t tab = ld_be32(obj + 0x17F4), cnt = ld_be32(lst + 0x6F0);
+    if (!tab || !cnt || cnt > kNwEnt || !span_ok(lst + 0x6F4, 2 * (uint64_t)cnt)) return;
+    for (uint32_t k = 0; k < cnt; k++) {
+        const uint32_t id = ld_be16(lst + 0x6F4 + 2 * k) & 0xFFFu, e = tab + 0x22 * id;
+        if (!span_ok(e, 0x22)) continue;
+        const uint32_t ir = ld_be16(e + 8 + 2 * b), iv = ld_be16(e + 0x10 + 2 * b);
+        if (ir >= cap || iv >= cap || ir == iv || g_nw_mgen[iv] != gen || g_nw_mgen[ir] != gen) continue;
+        uint32_t v = g_nw_mval[iv], r = g_nw_mval[ir];
+        g_fo_pairs.fetch_add(1, std::memory_order_relaxed);
+        if (v > r) g_fo_over.fetch_add(1, std::memory_order_relaxed);
+        if (n) { v = fa_sample(g_fo_vis[id], frame, v, n); r = fa_sample(g_fo_ref[id], frame, r, n); }
+        st_be32(flags + (iv << 2), v > r ? r : v);
+        st_be32(flags + (ir << 2), r);
+    }
+}
+
 /* 1: set b evaluated and marked read (or the report wait timed out: nothing written, as the lifted timeout);
    0: layout unexpected, run the lifted body */
 int occ_flare_hold(uint32_t obj, int32_t b, uint32_t frame, const volatile uint64_t* ts, uint32_t rep)
@@ -952,6 +988,7 @@ int occ_flare_hold(uint32_t obj, int32_t b, uint32_t frame, const volatile uint6
     if (fa_n && g_fr_on) g_fr_pairs.fetch_add(fr_average(b, cap, gen, frame, flags, fa_n), std::memory_order_relaxed);
     if (g_ft_on < 0) g_ft_on = env_int("R3_OCC_FLARE_TRACE", 0) != 0;
     if (g_ft_on) ft_trace(b, cap, gen, frame, flags);
+    if (g_fo_on) fo_pairs(b, cap, gen, frame, flags, fa_n);
     g_fh_sets.fetch_add(1, std::memory_order_relaxed);
     g_fh_held.fetch_add(held, std::memory_order_relaxed);
     g_fh_vis.fetch_add(vis, std::memory_order_relaxed);
@@ -964,9 +1001,10 @@ int occ_flare_hold(uint32_t obj, int32_t b, uint32_t frame, const volatile uint6
             fprintf(stderr, "[occ] flare hold: sets %lld, drawables visible %lld, kept visible by the hold %lld "
                             "(R3_OCC_FLARE_HOLD=%d frames, 0 = off), dips raised %lld (R3_OCC_FLARE_SMOOTH=%d), "
                             "jitter-averaged sets %lld / values changed %lld (R3_OCC_FLARE_AVG=%d, window %d), "
-                            "flare ratio pairs averaged %lld (R3_OCC_FLARE_RATIO=%d)\n",
+                            "flare ratio pairs averaged %lld (R3_OCC_FLARE_RATIO=%d), "
+                            "glare quads %lld / visible above reference %lld (R3_OCC_FLARE_OVER=%d)\n",
                     g_fh_sets.load(), g_fh_vis.load(), g_fh_held.load(), g_fh_frames, g_fh_dips.load(), g_fh_smooth,
-                    g_fa_sets.load(), g_fa_changed.load(), g_fa_on, g_fa_n, g_fr_pairs.load(), g_fr_on);
+                    g_fa_sets.load(), g_fa_changed.load(), g_fa_on, g_fa_n, g_fr_pairs.load(), g_fr_on, g_fo_pairs.load(), g_fo_over.load(), g_fo_on);
         }
     }
     return 1;
@@ -1054,6 +1092,7 @@ extern "C" int r3_occ_wait(ppu_context* ctx)
         g_fh_smooth = env_int("R3_OCC_FLARE_SMOOTH", 0) != 0;
         g_fa_on = env_int("R3_OCC_FLARE_AVG", 1) != 0;
         g_fr_on = env_int("R3_OCC_FLARE_RATIO", 1) != 0;
+        g_fo_on = env_int("R3_OCC_FLARE_OVER", 1) != 0;
         if (g_occ_block != 1 || g_sp_on || g_nw_on || g_occ_partial) {
             if (g_fh_frames)
                 fprintf(stderr, "[occ] R3_OCC_FLARE_HOLD: off (needs R3_OCC_BLOCKING=1, R3_OCC_NOWAIT=0, RSX_OCC_SPEC_VISIBLE=0 "
