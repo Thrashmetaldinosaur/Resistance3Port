@@ -50,6 +50,8 @@ extern "C" void* g_kbm_hwnd;                                                    
 extern "C" void r2rsx_prof_enable(int on);                                          // r2rsx_bridge.cpp
 extern "C" int r2rsx_prof_sample(double* frames, double* draws_per_frame, double* us_per_draw);
 extern "C" int r2rsx_enabled(void);
+extern "C" volatile int g_r2fg_active;                                              // VKR2FrameGen.cpp: frames shown per present, 0 = off
+extern "C" volatile unsigned g_r2fg_shown;                                          // VKR2FrameGen.cpp: frames shown so far
 extern "C" int r2pc_latency_stats(double* total_ms, double* render_ms, double* gpu_ms); // VKR2PcExtras.cpp
 
 namespace {
@@ -359,6 +361,16 @@ void update_overlay_text(bool fresh)
     if (r2rsx_enabled() && r2rsx_prof_sample(&fr, &dpf, &upd)) {
         swprintf(b, 160, L"\nRSX   %5.1f fps   %4.0f draws/frame   %5.1f us/draw", fr / std::max(dt, 0.05), dpf, upd);
         t += b;
+    }
+    {   // DLSS frame generation: the frames put on screen, generated ones included (the lines above count the game's own)
+        static unsigned shown0 = 0;
+        const unsigned shown = g_r2fg_shown, ds = shown - shown0;
+        shown0 = shown;
+        if (g_r2fg_active > 1) {
+            if (ds) swprintf(b, 160, L"\nShown %5.1f fps   frame generation %dx", ds / std::max(dt, 0.05), g_r2fg_active);
+            else swprintf(b, 160, L"\nFrame generation %dx", g_r2fg_active);
+            t += b;
+        }
     }
     {   // NVIDIA Reflex markers on (VK_NV_low_latency2): PC latency from the driver's frame reports, as R1
         double lt = 0, lr = 0, lg = 0;
