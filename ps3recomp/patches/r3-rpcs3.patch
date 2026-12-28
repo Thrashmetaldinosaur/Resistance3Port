@@ -38957,10 +38957,10 @@ index 0000000..daeaeb3
 +}
 diff --git a/rpcs3/Emu/RSX/VK/VKR2Upscaler.cpp b/rpcs3/Emu/RSX/VK/VKR2Upscaler.cpp
 new file mode 100644
-index 0000000..4134810
+index 0000000..e8be069
 --- /dev/null
 +++ b/rpcs3/Emu/RSX/VK/VKR2Upscaler.cpp
-@@ -0,0 +1,14357 @@
+@@ -0,0 +1,14585 @@
 +// R2PORT: Resistance 2 port addition (not upstream RPCS3). See VKR2Upscaler.h.
 +//
 +// How it works (all inert unless RSX_FSR=1/2/4; 4 = Intel XeSS, VKR2XeSS.cpp, FSR 3.1 fallback):
@@ -39604,6 +39604,14 @@ index 0000000..4134810
 +		// signature is kept for the next frame, where it is the previous one. Same pairs and trust; 2 also runs the old
 +		// searches and counts the differences (0 expected).
 +		u32 om_pair_fast = 1;
++		// RSX_DLSS_OBJMV_OWN_PAIR (default 1; 0 = off): a skinned draw (R3: foliage, its bones are the wind) is paired by the
++		// constants of its own transform, without the camera's: R3's foliage programs read the view matrix next to the
++		// view-projection, so every copy "moved" while the camera did, RSX_DLSS_OBJMV_NEAREST_PAIR could not tell the copies
++		// apart and the pairing by draw order / bone palette gave bushes the previous place of another bush (one shown picture
++		// with a bush in the wrong place). The same own constants = the same copy; else the nearest copy that did not stand
++		// still and is within RSX_DLSS_OBJMV_OWN_MAX (world units); else its own copy was not drawn: unpaired, camera motion.
++		bool om_own_pair = true;
++		float om_own_max = 1.f;
 +		// RSX_AA_OBJMV_DEFER_SPEC (default 1; 0 = off): a command buffer closing with deferred draws (RSX_AA_OBJMV_DEFER)
 +		// copies their constants to spare history slots; the late starts among them keep the copy, so they have their own
 +		// velocity next frame. RSX_AA_OBJMV_DEFER_HIST alone only covered the flip's command buffer (R2 1120 19:06 run.log:
@@ -39990,6 +39998,8 @@ index 0000000..4134810
 +		if (const char* e = std::getenv("RSX_DLSS_OBJMV_PAIR_NEAREST"); e && *e) r.om_pair_near = static_cast<u32>(std::clamp(std::atoi(e), 0, 64));
 +		if (const char* e = std::getenv("RSX_DLSS_OBJMV_PAL_SIG"); e && *e) r.om_pal_sig = static_cast<u32>(std::clamp(std::atoi(e), 0, 2));
 +		if (const char* e = std::getenv("RSX_DLSS_OBJMV_PAIR_FAST"); e && *e) r.om_pair_fast = static_cast<u32>(std::clamp(std::atoi(e), 0, 2));
++		if (const char* e = std::getenv("RSX_DLSS_OBJMV_OWN_PAIR"); e && *e) r.om_own_pair = *e != '0';
++		if (const char* e = std::getenv("RSX_DLSS_OBJMV_OWN_MAX"); e && *e) r.om_own_max = std::fmax(static_cast<float>(std::atof(e)), 0.f);
 +		if (const char* e = std::getenv("RSX_AA_OBJMV_DEFER_SPEC"); e && *e) r.om_late_spec = *e != '0';
 +		if (const char* e = std::getenv("RSX_AA_STATIC_SNAP"); e && *e) r.static_snap = std::atoi(e) != 0;
 +		if (const char* e = std::getenv("RSX_AA_STATIC_SNAP_PX"); e && *e) r.static_snap_px = std::clamp(static_cast<float>(std::atof(e)), 0.f, 1.f);
@@ -42353,6 +42363,7 @@ index 0000000..4134810
 +		u8 om_dage = 255;              // RSX_DLSS_OBJMV_DEFORM_CARRY: frames since its vertex data last changed (255: never seen changing)
 +		u8 om_mage = 255;              // RSX_AA_OBJMV_DEFER_HOLD: frames since it last moved (255: never seen moving)
 +		const void* vkvp = nullptr; // the VKVertexProgram that drew it
++		bool om_still = false; // RSX_DLSS_OBJMV_OWN_PAIR: its own transform was the same in the frame before
 +		m4 M;
 +	};
 +
@@ -42667,6 +42678,7 @@ index 0000000..4134810
 +		u32 om_np_checked = 0, om_np_clear = 0, om_np_repaired = 0, om_np_trust = 0, om_np_far = 0, om_np_ambig = 0; // RSX_DLSS_OBJMV_NEAREST_PAIR
 +		u32 om_sway_frame = 0, om_sway_runs = 0, om_sway_chk = 0; // RSX_DLSS_OBJMV_SWAY: probe checks this frame (bounded) / per log window
 +		u32 om_pn_checked = 0, om_pn_repaired = 0, om_pn_static = 0; // RSX_DLSS_OBJMV_PAIR_NEAREST
++		u32 om_ow_same = 0, om_ow_moved = 0, om_ow_other = 0, om_ow_open = 0; // RSX_DLSS_OBJMV_OWN_PAIR
 +		u64 om_pf_wrong = 0, om_pf_checked = 0; // RSX_DLSS_OBJMV_PAIR_FAST=2: searches that differ from the old ones
 +		u64 om_ps_reject = 0, om_ps_full = 0, om_ps_wrong = 0; // RSX_DLSS_OBJMV_PAL_SIG: copies rejected / compared in full / (=2) wrongly rejected
 +		u32 vote_fail_logged = 0;
@@ -44287,6 +44299,203 @@ index 0000000..4134810
 +		return true;
 +	}
 +
++	// RSX_DLSS_OBJMV_OWN_PAIR: the previous-frame copies of a skinned draw by the constants of their own transform
++	struct om_own_t
++	{
++		struct run
++		{
++			const vp_info* prog = nullptr;
++			u32 reg = 0, m = 0; // its own constants: reg[reg .. reg + m)
++			u32 at = 0, n = 0;  // its copies: ent[at .. at + n)
++			u32 val = 0;        // their constants, m vec4 each
++		};
++		u32 gen = 0;              // g_omc.gen the tables belong to
++		flat_map<4096> runs;      // key base -> run + 1
++		flat_map<om_map_n> same;  // (key base, own constants) -> the first copy (prev_F entry) + 1
++		std::vector<run> r;
++		std::vector<u16> reg;
++		std::vector<u32> ent;
++		std::vector<float> val;
++		struct link { u32 next = 0, last = 0; }; // per prev_F entry: the copies with the same own constants (entry + 1)
++		std::vector<link> chain;
++	};
++	om_own_t g_omo;
++
++	// A constant that is a camera row: parallel to a row of the view-projection (R3: the view matrix; its rows are those of
++	// the view-projection without the projection's scale)
++	bool om_camera_row(const float* consts, u32 row0, u32 c)
++	{
++		const float* v = consts + usz{c} * 4;
++		const double vv = static_cast<double>(v[0]) * v[0] + static_cast<double>(v[1]) * v[1] + static_cast<double>(v[2]) * v[2];
++		if (!(vv > 1e-8)) return false;
++		for (u32 r = 0; r < 4; ++r)
++		{
++			const float* p = consts + (usz{row0} + r) * 4;
++			const double pp = static_cast<double>(p[0]) * p[0] + static_cast<double>(p[1]) * p[1] + static_cast<double>(p[2]) * p[2];
++			if (!(pp > 1e-8)) continue;
++			const double k = (static_cast<double>(v[0]) * p[0] + static_cast<double>(v[1]) * p[1] + static_cast<double>(v[2]) * p[2]) / pp;
++			const double tol = 2e-3 * std::sqrt(vv);
++			if (std::fabs(v[0] - k * p[0]) <= tol && std::fabs(v[1] - k * p[1]) <= tol && std::fabs(v[2] - k * p[2]) <= tol &&
++				std::fabs(v[3] - k * p[3]) <= 2e-3 * (std::fabs(static_cast<double>(v[3])) + std::sqrt(vv)))
++				return true;
++		}
++		return false;
++	}
++
++	u64 om_own_hash(const float* v, u32 m)
++	{
++		u64 h = 0x9e3779b97f4a7c15ull;
++		for (u32 k = 0; k < m * 4; k += 2)
++		{
++			u64 w;
++			std::memcpy(&w, v + k, sizeof(w));
++			h = mix64(h, w);
++		}
++		return h;
++	}
++
++	// The run of e's key base (gathered once per frame), nullptr: nothing to tell its copies apart by
++	const om_own_t::run* om_own_run(const mvp_entry& e)
++	{
++		auto& st = g_r2;
++		auto& c = g_omo;
++		if (!r2cfg().om_cache || !e.kbase || e.loose || e.prog->vprow < 0) return nullptr;
++		if (c.gen != g_omc.gen)
++		{
++			c.gen = g_omc.gen;
++			c.runs.clear();
++			c.same.clear();
++			c.r.clear();
++			c.reg.clear();
++			c.ent.clear();
++			c.val.clear();
++			c.chain.assign(st.prev_F.e.size(), {});
++		}
++		u32* const slot = c.runs.find(e.kbase, true);
++		if (!slot) return nullptr;
++		if (!*slot)
++		{
++			om_own_t::run x;
++			x.prog = e.prog;
++			x.reg = static_cast<u32>(c.reg.size());
++			x.at = static_cast<u32>(c.ent.size());
++			x.val = static_cast<u32>(c.val.size());
++			const u32 row0 = static_cast<u32>(e.prog->vprow);
++			const float* a = st.cur_F.consts.data() + e.const_off;
++			for (const u16 k : e.prog->reads)
++				if (k < 468 && !(k >= row0 && k < row0 + 4) && !om_camera_row(a, row0, k)) c.reg.push_back(k);
++			x.m = static_cast<u32>(c.reg.size()) - x.reg;
++			for (u32 k = 0; x.m && k < 1024; ++k)
++			{
++				const u32* q = st.om_prev.find(mix64(e.kbase, k), false);
++				if (!q) break;
++				if (*q >= st.prev_F.e.size() || st.prev_F.e[*q].prog != e.prog) continue;
++				const float* b = st.prev_F.consts.data() + st.prev_F.e[*q].const_off;
++				const usz o = c.val.size();
++				c.val.resize(o + usz{x.m} * 4);
++				for (u32 j = 0; j < x.m; ++j) std::memcpy(c.val.data() + o + usz{j} * 4, b + usz{c.reg[x.reg + j]} * 4, 4 * sizeof(float));
++				c.ent.push_back(*q);
++				x.n++;
++				if (u32* f = c.same.find(mix64(e.kbase, om_own_hash(c.val.data() + o, x.m)), true))
++				{
++					if (!*f) *f = *q + 1;
++					else
++					{
++						auto& head = c.chain[*f - 1];
++						c.chain[(head.last ? head.last : *f) - 1].next = *q + 1;
++						head.last = *q + 1;
++					}
++				}
++			}
++			c.r.push_back(x);
++			*slot = static_cast<u32>(c.r.size());
++		}
++		const auto& r = c.r[*slot - 1];
++		return r.prog == e.prog && r.m && r.n ? &r : nullptr;
++	}
++
++	// Of the copies with the same own constants as prev_F entry q (one mesh drawn in several passes) the one with the
++	// nearest bone palette
++	u32 om_own_nearest_pose(const mvp_entry& e, u32 q)
++	{
++		const auto& st = g_r2;
++		if (!g_omo.chain[q].next) return q;
++		const float* a = st.cur_F.consts.data() + e.const_off;
++		u32 best = q, n = 0;
++		double bd = HUGE_VAL;
++		for (u32 w = q + 1; w && n < 8 && bd > 0; w = g_omo.chain[w - 1].next, ++n)
++			if (const double d = om_pal_l1(a, st.prev_F.consts.data() + st.prev_F.e[w - 1].const_off, e.prog->pal.data(), e.prog->pal.size(), bd); d < bd)
++			{
++				bd = d;
++				best = w - 1;
++			}
++		return best;
++	}
++
++	// RSX_DLSS_OBJMV_OWN_PAIR (om_classify, skinned draws): 1 = e.prev is its own previous draw, -1 = that was not drawn,
++	// 0 = its own constants do not tell (all copies share them: the transform is in the bones)
++	int om_own_find(mvp_entry& e)
++	{
++		auto& st = g_r2;
++		e.om_still = false;
++		if (!r2cfg().om_own_pair) return 0;
++		const auto* r = om_own_run(e);
++		if (!r)
++		{
++			st.om_ow_open++;
++			return 0;
++		}
++		auto& c = g_omo;
++		thread_local std::vector<float> cur;
++		cur.resize(usz{r->m} * 4);
++		const float* a = st.cur_F.consts.data() + e.const_off;
++		for (u32 j = 0; j < r->m; ++j) std::memcpy(cur.data() + usz{j} * 4, a + usz{c.reg[r->reg + j]} * 4, 4 * sizeof(float));
++		if (const u32* f = c.same.find(mix64(e.kbase, om_own_hash(cur.data(), r->m)), false))
++		{
++			if (r->n > 1)
++			{
++				u32 n = 0;
++				for (u32 w = *f; w; w = c.chain[w - 1].next) n++;
++				if (n == r->n)
++				{
++					st.om_ow_open++;
++					return 0;
++				}
++			}
++			e.prev = om_own_nearest_pose(e, *f - 1);
++			e.om_still = true;
++			st.om_ow_same++;
++			return 1;
++		}
++		u32 best = UINT32_MAX;
++		double bd = HUGE_VAL, bm = 0;
++		for (u32 k = 0; k < r->n; ++k)
++		{
++			const float* v = c.val.data() + r->val + usz{k} * r->m * 4;
++			double d = 0, mx = 0;
++			for (u32 j = 0; j < r->m * 4 && d < bd; ++j)
++			{
++				const double x = std::fabs(static_cast<double>(cur[j]) - v[j]);
++				d += x;
++				mx = std::fmax(mx, x);
++			}
++			if (d < bd)
++			{
++				bd = d;
++				bm = mx;
++				best = c.ent[r->at + k];
++			}
++		}
++		if (best == UINT32_MAX || st.prev_F.e[best].om_still || !(bm <= r2cfg().om_own_max))
++		{
++			st.om_ow_other++;
++			return -1;
++		}
++		e.prev = om_own_nearest_pose(e, best);
++		st.om_ow_moved++;
++		return 1;
++	}
++
 +	// RSX_DLSS_OBJMV_NEAREST_PAIR (om_classify, skinned draws): pairs e with the previous-frame copy of its draw key whose
 +	// own transform constants (direct reads below 468 outside the camera rows; the bone palette is never a direct read)
 +	// are nearest, when that copy is unambiguous (r2om_nearest_pick). clear: e.prev is that copy; trust: its own change
@@ -44572,6 +44781,14 @@ index 0000000..4134810
 +				st.om_loose++;
 +			}
 +		}
++		// RSX_DLSS_OBJMV_OWN_PAIR: more copies than last frame, this one has no partner by its ordinal: only by its transform
++		bool own_only = false;
++		if (!pp && r2cfg().om_own_pair && e.prog->indexed && e.kbase && !e.om_nw)
++		{
++			pp = st.om_prev.find(mix64(e.kbase, 0), false);
++			if (pp && (*pp >= st.prev_F.e.size() || st.prev_F.e[*pp].prog != e.prog)) pp = nullptr;
++			own_only = pp != nullptr;
++		}
 +		if (!pp)
 +		{
 +			e.om |= om_new;
@@ -44675,7 +44892,14 @@ index 0000000..4134810
 +			}
 +			// RSX_DLSS_OBJMV_NEAREST_PAIR: the same character among same-type copies (may re-pair e.prev)
 +			bool np_clear = false, np_trust = false;
-+			om_nearest_xform(e, np_clear, np_trust);
++			const int own = om_own_find(e);
++			if (own < 0 || (own == 0 && own_only))
++			{
++				e.om = static_cast<decltype(e.om)>((e.om & ~om_matched) | om_new);
++				return;
++			}
++			if (own > 0) np_clear = true;
++			else om_nearest_xform(e, np_clear, np_trust);
 +			const auto& ps = st.prev_F.e[e.prev];
 +			const float* a = st.cur_F.consts.data() + e.const_off;
 +			const float* b = st.prev_F.consts.data() + ps.const_off;
@@ -48514,6 +48738,10 @@ index 0000000..4134810
 +					r2log("objmv pairing by nearest constants (RSX_DLSS_OBJMV_PAIR_NEAREST=%u): %u changed skinned / non-affine pairs checked, %u re-paired with another occurrence (%u identical: static); late-start copies at command buffer ends %u, kept %u (RSX_AA_OBJMV_DEFER_SPEC=%d)",
 +						r2cfg().om_pair_near, st.om_pn_checked, st.om_pn_repaired, st.om_pn_static, o.t_late_spec, o.t_late_promo, r2cfg().om_late_spec ? 1 : 0);
 +				st.om_pn_checked = st.om_pn_repaired = st.om_pn_static = 0;
++				if (r2cfg().om_own_pair)
++					r2log("objmv pairing by own transform (RSX_DLSS_OBJMV_OWN_PAIR): skinned draws standing still %u, moved %u, their own copy not in the previous frame %u (camera motion), not decided (old pairing) %u",
++						st.om_ow_same, st.om_ow_moved, st.om_ow_other, st.om_ow_open);
++				st.om_ow_same = st.om_ow_moved = st.om_ow_other = st.om_ow_open = 0;
 +				if (r2cfg().om_pair_fast == 2)
 +				r2log("objmv pair searches (RSX_DLSS_OBJMV_PAIR_FAST=2): %llu searches checked, %llu differ from the old ones", static_cast<unsigned long long>(st.om_pf_checked), static_cast<unsigned long long>(st.om_pf_wrong));
 +			if (r2cfg().om_pal_sig && (st.om_ps_reject || st.om_ps_full))
