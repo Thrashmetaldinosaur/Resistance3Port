@@ -601,7 +601,7 @@ extern "C" void r2pf_frame_tick(void)
 }
 
 extern "C" int r2pf_overlay_get(void) { return s_overlay; }
-extern "C" void r2pf_overlay_set(int on) { if (s_overlay_allowed) s_overlay = on ? 1 : 0; }
+extern "C" void r2pf_overlay_set(int on) { if (on) s_overlay_allowed = 1; s_overlay = on ? 1 : 0; }   // the menu row also lifts R2_OVERLAY=0
 extern "C" void r2pf_overlay_graph_set(int on) { s_graph = on ? 1 : 0; }
 
 // Start-up status panel: "Compiling shaders 120 / 1500" (UTF-8). A trailing "N / M" also drives the
