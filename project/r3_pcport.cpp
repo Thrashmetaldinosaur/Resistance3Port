@@ -3,7 +3,8 @@
  * Runs on the game window's thread (rsx_null_backend.c calls g_port_ui_tick
  * from its message pump, ~250 times a second; the window is the RPCS3 and
  * Vulkan renderers' window):
- *   F10 (or holding Esc for 1 s, R3_ESC_HOLD_MENU=0 off, or View+Menu / Select+Start on a controller for 1.5 s)
+ *   F10 (or holding Esc for 1 s, R3_ESC_HOLD_MENU=0 off, or View+Menu / Select+Start on a controller for 1.5 s,
+ *        R3_PAD_MENU_HOLD_MS=<ms>, 0 = at the press)
  *        "Quit to desktop?" prompt: Enter / Space / A = yes, Esc / Backspace / B
  *        = no. The game is paused and gets no input while it is up. Yes waits
  *        for a save in progress (cellSaveData.c g_savedata_busy, 15 s at most),
@@ -781,11 +782,14 @@ static int menu_edges(int in, int* prev)
 static int pad_quit_combo(void)                      /* View + Menu held on a controller */
 {
     static ULONGLONG held_since = 0; static int fired = 0;
+    static int hold = -1;
+    if (hold < 0) { const char* e = getenv("R3_PAD_MENU_HOLD_MS"); hold = (e && *e) ? atoi(e) : 1500; if (hold < 0) hold = 1500;
+                    fprintf(stderr, "[pcport] View+Menu opens the PC menu after %d ms%c", hold, 10); }
     const WORD m = XINPUT_GAMEPAD_START | XINPUT_GAMEPAD_BACK;
     if ((xi_buttons() & m) != m) { held_since = 0; fired = 0; return 0; }
     const ULONGLONG now = GetTickCount64();
     if (!held_since) held_since = now;
-    if (!fired && now - held_since >= 1500) { fired = 1; return 1; }   /* once per hold */
+    if (!fired && now - held_since >= (ULONGLONG)hold) { fired = 1; return 1; }   /* once per hold */
     return 0;
 }
 /* Esc held 1 s opens the PC menu, as in R1 (the tap still reaches the game's pause menu).

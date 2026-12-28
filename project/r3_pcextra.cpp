@@ -339,10 +339,33 @@ static void xmap_load(void)
     }
     const char* sp = getenv("PAD_SOUTHPAW"); s_southpaw = sp && *sp && *sp != '0';
 }
+/* R3_PAD_MENU_HOLD_MS under 500: View+Menu is a shortcut of the port (r3_pcport.cpp), so the pair is kept from the game
+ * (it would open the game's own pause menu behind the PC menu). The one that goes down first waits 80 ms for the other;
+ * alone it then reaches the game as usual, and a tap shorter than that as a 60 ms press. */
+static void menu_chord(int port, XINPUT_GAMEPAD* gp)
+{
+    static int on = -1;
+    static struct { ULONGLONG t0, tap_end; WORD first, tap; int both; } s[8];
+    if (on < 0) { const char* e = getenv("R3_PAD_MENU_HOLD_MS"); on = e && *e && atoi(e) >= 0 && atoi(e) < 500; }
+    if (!on || port < 0 || port >= 8) return;
+    const WORD m = XINPUT_GAMEPAD_START | XINPUT_GAMEPAD_BACK, d = gp->wButtons & m;
+    const ULONGLONG now = GetTickCount64();
+    auto& c = s[port];
+    if (d == m) { c.both = 1; c.first = c.tap = 0; }
+    if (c.both) { gp->wButtons &= ~m; if (!d) c.both = 0; return; }
+    if (d) {
+        if (c.first != d) { c.first = d; c.t0 = now; c.tap = 0; }
+        if (now - c.t0 < 80) gp->wButtons &= ~m;
+        return;
+    }
+    if (c.first && now - c.t0 < 80 + 32) { c.tap = c.first; c.tap_end = now + 60; }   /* let go before the game saw it */
+    c.first = 0;
+    if (c.tap) { if (now < c.tap_end) gp->wButtons |= c.tap; else c.tap = 0; }
+}
 static void xi_hook(int port, void* gp_)
 {
-    (void)port;
     XINPUT_GAMEPAD* gp = (XINPUT_GAMEPAD*)gp_;
+    menu_chord(port, gp);
     if (s_southpaw) {
         std::swap(gp->sThumbLX, gp->sThumbRX);
         std::swap(gp->sThumbLY, gp->sThumbRY);
