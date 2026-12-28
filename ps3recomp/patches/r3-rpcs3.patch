@@ -38957,10 +38957,10 @@ index 0000000..daeaeb3
 +}
 diff --git a/rpcs3/Emu/RSX/VK/VKR2Upscaler.cpp b/rpcs3/Emu/RSX/VK/VKR2Upscaler.cpp
 new file mode 100644
-index 0000000..e8be069
+index 0000000..5f0adb1
 --- /dev/null
 +++ b/rpcs3/Emu/RSX/VK/VKR2Upscaler.cpp
-@@ -0,0 +1,14585 @@
+@@ -0,0 +1,14598 @@
 +// R2PORT: Resistance 2 port addition (not upstream RPCS3). See VKR2Upscaler.h.
 +//
 +// How it works (all inert unless RSX_FSR=1/2/4; 4 = Intel XeSS, VKR2XeSS.cpp, FSR 3.1 fallback):
@@ -39293,6 +39293,12 @@ index 0000000..e8be069
 +		// depth-writing scene draws before it. Decal / impact-effect runs (8+ draws, depth test, no depth write) in the
 +		// pre-pass ended the scene there: the real material pass then ran outside the window at full scale.
 +		u32 mat_ratio = 4;
++		// RSX_AA_MAT_EQUAL (default 1; 0 = old: the ratio alone): a run whose draws mostly test depth EQUAL is the material
++		// pass whatever its size. EQUAL redraws geometry the pre-pass laid down; decals and impact effects test LEQUAL.
++		// Rooms that draw many objects into the pre-pass but few into the material pass (R3 Haven farmhouse: 948 + 19
++		// depth-writing, 221 EQUAL draws, just under 1/4) were rejected 3 frames in a row: no DLSS and no RSX_SSAO on 3 of
++		// 4 frames, so the contact shadows and the sharpness flickered at 15 Hz.
++		bool mat_equal = true;
 +		// RSX_AA_MAT_DW_TAIL=<n> (default 16; 0 = old rule: none): a material-pass run may contain up to 1/n depth-writing
 +		// draws. R3 ends its material pass with a few depth-writing draws into the scene pair (~24 of ~1700); with the old
 +		// rule the scene never ended, the upscaler only ran at the flip and its result was dropped at a reduced render
@@ -39928,6 +39934,7 @@ index 0000000..e8be069
 +		if (const char* e = std::getenv("RSX_AA_CLASSIFY_CDW")) r.classify_cdw = std::atoi(e) != 0;
 +		if (const char* e = std::getenv("RSX_AA_CLASSIFY_CDW_CAP")) r.classify_cdw_cap = static_cast<u32>(std::max(0, std::min(1000, std::atoi(e))));
 +			if (const char* e = std::getenv("RSX_AA_MAT_RATIO")) r.mat_ratio = static_cast<u32>(std::max(0, std::min(64, std::atoi(e))));
++		r.mat_equal = pdq_env_int("RSX_AA_MAT_EQUAL", 1) != 0;
 +		if (const char* e = std::getenv("RSX_AA_MAT_DW_TAIL")) r.mat_dw_tail = static_cast<u32>(std::max(0, std::min(1024, std::atoi(e))));
 +			if (const char* e = std::getenv("R2_UPS_LOG")) r.passlog = std::max(0, std::atoi(e));
 +			if (const char* e = std::getenv("RSX_AA_LINK")) r.link = std::atoi(e) != 0;
@@ -42749,6 +42756,7 @@ index 0000000..e8be069
 +		// Split frames (r2aa_settings::split)
 +		bool run_scene = false;        // the current run of draws goes into the scene pair
 +		u32 run_draws = 0, run_dw = 0; // its draws / draws with depth writes
++		u32 run_eq = 0;                // its depth-EQUAL draws without depth writes (RSX_AA_MAT_EQUAL)
 +		bool mat_done = false;         // a material pass (scene-pair run without depth writes) has finished
 +		u32 win_dw = 0;                // depth-writing scene-pair draws since the logical frame boundary (RSX_AA_MAT_RATIO)
 +		u32 win_ndw = 0;               // scene-pair draws without depth writes since the last depth-writing one
@@ -42804,12 +42812,13 @@ index 0000000..e8be069
 +		const u32 ndw = st.run_dw ? st.run_draws - st.run_dw : st.win_ndw;
 +		const u32 dwb = st.win_dw - std::min(st.win_dw, st.run_dw);
 +		if (!r || static_cast<u64>(ndw) * r >= dwb) return true;
++		if (r2cfg().mat_equal && static_cast<u64>(st.run_eq) * 2 > st.run_draws) return true;
 +		if (log && st.diag_mat < 8)
 +		{
 +			st.diag_mat++;
-+			r2logd("material-pass candidate rejected f%u: %u scene draws (%08x/%08x, last run %u) without depth writes ending before draw %u, "
++			r2logd("material-pass candidate rejected f%u: %u scene draws (%08x/%08x, last run %u, %u depth-EQUAL) without depth writes ending before draw %u, "
 +				"fewer than 1/%u of the %u depth-writing scene draws before them (decals / effects in the pre-pass; RSX_AA_MAT_RATIO=0: old rule)",
-+				st.frame, st.win_ndw, st.scene_rt, st.scene_ds, st.run_draws, st.draw_index, r, st.win_dw);
++				st.frame, st.win_ndw, st.scene_rt, st.scene_ds, st.run_draws, st.run_eq, st.draw_index, r, st.win_dw);
 +		}
 +		return false;
 +	}
@@ -46300,13 +46309,17 @@ index 0000000..e8be069
 +	{
 +		if (mat_run(true)) st.mat_done = true;
 +		st.run_scene = scene_pair;
-+		st.run_draws = st.run_dw = 0;
++		st.run_draws = st.run_dw = st.run_eq = 0;
 +	}
 +	if (scene_pair && (dtest || dwrite))
 +	{
 +		st.run_draws++;
 +		if (dwrite) { st.run_dw++; st.win_dw++; st.win_ndw = 0; }
-+		else st.win_ndw++;
++		else
++		{
++			st.win_ndw++;
++			if (dtest && regs->depth_func() == rsx::comparison_function::equal) st.run_eq++;
++		}
 +	}
 +	st.draw_index++;
 +	if (st.pl.open)
@@ -48081,7 +48094,7 @@ index 0000000..e8be069
 +		st.flips_since = 0;
 +		st.mat_done = false;
 +		st.run_scene = false;
-+		st.run_draws = st.run_dw = 0;
++		st.run_draws = st.run_dw = st.run_eq = 0;
 +		// Pick next frame's scene: the depth buffer with most depth-tested draws, then its busiest colour target
 +		// RSX_AA_CLASSIFY: only pairs that look like the main view count (ReShade generic depth: skip small and
 +		// shadow-map-like targets): colour wider than 512, at least half the largest candidate area, depth written.
