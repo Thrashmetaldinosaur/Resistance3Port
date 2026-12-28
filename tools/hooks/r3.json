@@ -1878,6 +1878,62 @@
      "        vm_write16(R_28 + 0x1E, R_16);"
     ]
    }
+  ],
+  "func_007577E4": [
+   {
+    "at": 0,
+    "ctx": null,
+    "rm": [
+     "void func_007577E4(ppu_context* ctx) {"
+    ],
+    "add": [
+     "extern \"C\" void r3_fx_grade(uint32_t view, uint32_t block, uint32_t buf);   /* R3: the game's colour grade, tint / saturation / curves (r3_pcextra.cpp) */",
+     "void func_007577E4(ppu_context* ctx) {"
+    ]
+   },
+   {
+    "at": 287,
+    "ctx": "        { float ftmp = (float)ctx->fpr[1]; uint32_t tmp; memcpy(&tmp, &ftmp, 4); vm_write32(R_31 + 0x8C, tmp); }",
+    "rm": [],
+    "add": [
+     "        r3_fx_grade((uint32_t)R_31, (uint32_t)R_30, vm_read32(R_28 + 0xB8));"
+    ]
+   }
+  ],
+  "func_007577F0": [
+   {
+    "at": 0,
+    "ctx": null,
+    "rm": [
+     "void func_007577F0(ppu_context* ctx) {"
+    ],
+    "add": [
+     "extern \"C\" void r3_fx_grade(uint32_t view, uint32_t block, uint32_t buf);   /* R3: the game's colour grade, tint / saturation / curves (r3_pcextra.cpp) */",
+     "void func_007577F0(ppu_context* ctx) {"
+    ]
+   },
+   {
+    "at": 284,
+    "ctx": "        { float ftmp = (float)ctx->fpr[1]; uint32_t tmp; memcpy(&tmp, &ftmp, 4); vm_write32(R_31 + 0x8C, tmp); }",
+    "rm": [],
+    "add": [
+     "        r3_fx_grade((uint32_t)R_31, (uint32_t)R_30, vm_read32(R_28 + 0xB8));"
+    ]
+   }
+  ],
+  "func_00745768": [
+   {
+    "at": 0,
+    "ctx": null,
+    "rm": [
+     "void func_00745768(ppu_context* ctx) {"
+    ],
+    "add": [
+     "extern \"C\" int r3_fx_palette_skip(void);   /* R3: the game's colour grade, colour palette pass (r3_pcextra.cpp) */",
+     "void func_00745768(ppu_context* ctx) {",
+     "        if (r3_fx_palette_skip()) return;"
+    ]
+   }
   ]
  },
  "preamble": [],

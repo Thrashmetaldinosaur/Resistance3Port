@@ -191,6 +191,10 @@ static void register_extra_options()
                "Brightens the dark and middle tones. Black stays black, so the picture does not wash out.",
                LX_ENV("BRIGHTEN"), { {"Off", ""}, {"+10%", "10"}, {"+15%", "15"}, {"+20%", "20"}, {"+25%", "25"}, {"+30%", "30"}, {"+35%", "35"},
                                      {"+40%", "40"}, {"+50%", "50"}, {"+60%", "60"}, {"+75%", "75"}, {"+100%", "100"} }, 0, {}, "rpcs3");
+    add_option(SEC_X_FX, "untint", "Remove colour tint",
+               "Takes the game's colour filter off the picture: yellow-brown in Haven, teal and green in other levels.",
+               LX_ENV("UNTINT"), { {"Off", ""}, {"10%", "10"}, {"20%", "20"}, {"30%", "30"}, {"40%", "40"}, {"50%", "50"}, {"60%", "60"},
+                                   {"70%", "70"}, {"80%", "80"}, {"90%", "90"}, {"100%", "100"} }, 0, {}, "rpcs3");
     add_option(SEC_X_FX, "lut", "Colour grading (LUT)",
                "Applies a colour grading file from the luts folder. Off is the PS3 look.",
                LX_ENV("LUT"), { {"Off  (PS3 look)", ""}, {"Original (identity)", "original"}, {"Custom (luts\\custom.cube)", "custom"} },

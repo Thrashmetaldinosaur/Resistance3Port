@@ -100,6 +100,7 @@ constexpr RowDef k_rows[] = {
     { "fx_ads_approx", SRC_PCM,     CAT_EFFECTS,  "Aim blur (restart)" },
     { "fx_motionblur", SRC_PCX,     CAT_EFFECTS,  "Motion blur" },
     { "fx_filmgrain",  SRC_PCX,     CAT_EFFECTS,  "Film grain" },
+    { "untint",        SRC_PCX,     CAT_EFFECTS,  "Remove colour tint" },
     { "colorblind",    SRC_PCX,     CAT_EFFECTS,  "Colour-blind filter" },
     { "mouse_sens",    SRC_PCM,     CAT_CONTROLS, "Mouse sensitivity" },
     { "aimassist",     SRC_PCX,     CAT_CONTROLS, "Aim assist" },

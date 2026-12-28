@@ -5,6 +5,7 @@ measurement) are in [RELEASE_HISTORY.md](RELEASE_HISTORY.md).
 
 ## Next release
 
+- **Remove colour tint** *(`R3_UNTINT`, off by default)*: a new setting that takes the game's colour filter off the picture, for example the yellow-brown one in Haven. In the F10 / F9 menus, the game's Options (PC EFFECTS) and the launcher; works at once, in steps of 10 %.
 - **Dark scene brightness** *(`R3_BRIGHTEN`, off by default)*: a new setting for dark places, in the F10 / F9 menus, the game's Options (PC DISPLAY) and the launcher. It brightens the dark and middle tones at once, while black stays black and the colours stay.
 - **Less processor time for object motion vectors in crowds** *(`RSX_DLSS_OBJMV_PAL_SIG`, default on; `0` = old)*: to follow a character between frames, its bones were compared with up to 32 other copies of the same model. Copies that are clearly different are now ruled out by a small summary of their bones. Same pairs, so the same picture. Haven (lv3 checkpoint 6): 42.4 -> 44.1 fps with the profiler on.
 - **Object motion vectors cost less in busy scenes** *(`RSX_DLSS_OBJMV_PAIR_FAST`, default on; `0` = old)*: the search for each plant's or character's previous copy now walks compact tables instead of the full draw records, and stops early once two identical copies are found. Same pairs, so the same picture (890,000 searches compared, 0 differences). Haven, the dropship at the barn, 1080p DLSS + Frame Generation: 54.1 -> 56.1 fps.

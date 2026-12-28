@@ -1285,6 +1285,7 @@ static void r2_pace_wait(uint64_t deadline)
 extern "C" volatile LONG r2_game_frames;   /* main.cpp r2_crash.inc: hang watchdog */
 extern "C" volatile long g_port_frame_no;  /* cellPad.c: keyboard menu mode needs frames, not just time */
 extern "C" volatile int g_r2pc_paused;     /* r3_pcport.cpp: focus pause / quit prompt */
+extern "C" volatile LONG g_r2pc_step;      /* r3_pcextra.cpp: frames to let through while paused */
 extern "C" volatile int g_ps3_host_paused; /* sys_ppu_thread.c: idle the SPU / RSX wait loops */
 /* VKR2Upscaler.cpp (PORT_DLSS_RESET_HITCH_MS): bumped on every pause and resume so a pause is not a DLSS hitch;
  * builds without the RPCS3 renderer link the local default */
@@ -1362,7 +1363,10 @@ extern "C" double r2_frame_period(double f1)
         /* parked at the frame boundary: SPU polls (and the RSX FIFO wait) nap too */
         g_ps3_host_paused = 1;
         InterlockedIncrement(&g_port_pause_gen);
-        while (g_r2pc_paused) { Sleep(5); InterlockedIncrement(&r2_game_frames); }
+        while (g_r2pc_paused) {
+            if (g_r2pc_step > 0) { InterlockedDecrement(&g_r2pc_step); break; }
+            Sleep(5); InterlockedIncrement(&r2_game_frames);
+        }
         InterlockedIncrement(&g_port_pause_gen);
         g_ps3_host_paused = 0;
         hitch_discard = 1;
