@@ -38957,10 +38957,10 @@ index 0000000..daeaeb3
 +}
 diff --git a/rpcs3/Emu/RSX/VK/VKR2Upscaler.cpp b/rpcs3/Emu/RSX/VK/VKR2Upscaler.cpp
 new file mode 100644
-index 0000000..5f0adb1
+index 0000000..7af868f
 --- /dev/null
 +++ b/rpcs3/Emu/RSX/VK/VKR2Upscaler.cpp
-@@ -0,0 +1,14598 @@
+@@ -0,0 +1,14627 @@
 +// R2PORT: Resistance 2 port addition (not upstream RPCS3). See VKR2Upscaler.h.
 +//
 +// How it works (all inert unless RSX_FSR=1/2/4; 4 = Intel XeSS, VKR2XeSS.cpp, FSR 3.1 fallback):
@@ -39299,6 +39299,12 @@ index 0000000..5f0adb1
 +		// depth-writing, 221 EQUAL draws, just under 1/4) were rejected 3 frames in a row: no DLSS and no RSX_SSAO on 3 of
 +		// 4 frames, so the contact shadows and the sharpness flickered at 15 Hz.
 +		bool mat_equal = true;
++		// RSX_AA_MAT_SMALL (default 1; 0 = old: any other target ends the scene): a target of at most a quarter of the scene's
++		// width and height, bound after the material pass, does not end the scene until a draw reads the scene colour. R3 draws
++		// 16x16 light tiles between two parts of its material pass while explosions and fires burn (Haven ridge fight): DLSS
++		// and RSX_SSAO ran before the tiles and again after the rest of the pass, so the contact shadows were applied twice on
++		// those frames (dark flashes around rocks, 2-5 a second).
++		bool mat_small = true;
 +		// RSX_AA_MAT_DW_TAIL=<n> (default 16; 0 = old rule: none): a material-pass run may contain up to 1/n depth-writing
 +		// draws. R3 ends its material pass with a few depth-writing draws into the scene pair (~24 of ~1700); with the old
 +		// rule the scene never ended, the upscaler only ran at the flip and its result was dropped at a reduced render
@@ -39935,6 +39941,7 @@ index 0000000..5f0adb1
 +		if (const char* e = std::getenv("RSX_AA_CLASSIFY_CDW_CAP")) r.classify_cdw_cap = static_cast<u32>(std::max(0, std::min(1000, std::atoi(e))));
 +			if (const char* e = std::getenv("RSX_AA_MAT_RATIO")) r.mat_ratio = static_cast<u32>(std::max(0, std::min(64, std::atoi(e))));
 +		r.mat_equal = pdq_env_int("RSX_AA_MAT_EQUAL", 1) != 0;
++		r.mat_small = pdq_env_int("RSX_AA_MAT_SMALL", 1) != 0;
 +		if (const char* e = std::getenv("RSX_AA_MAT_DW_TAIL")) r.mat_dw_tail = static_cast<u32>(std::max(0, std::min(1024, std::atoi(e))));
 +			if (const char* e = std::getenv("R2_UPS_LOG")) r.passlog = std::max(0, std::atoi(e));
 +			if (const char* e = std::getenv("RSX_AA_LINK")) r.link = std::atoi(e) != 0;
@@ -42758,6 +42765,8 @@ index 0000000..5f0adb1
 +		u32 run_draws = 0, run_dw = 0; // its draws / draws with depth writes
 +		u32 run_eq = 0;                // its depth-EQUAL draws without depth writes (RSX_AA_MAT_EQUAL)
 +		bool mat_done = false;         // a material pass (scene-pair run without depth writes) has finished
++		bool small_bind = false;       // the bound target is a small one the scene waits for (RSX_AA_MAT_SMALL)
++		u32 stat_small = 0, diag_small = 0;
 +		u32 win_dw = 0;                // depth-writing scene-pair draws since the logical frame boundary (RSX_AA_MAT_RATIO)
 +		u32 win_ndw = 0;               // scene-pair draws without depth writes since the last depth-writing one
 +		u32 hold_wins = 0;             // vote windows held in a row (RSX_AA_CLASSIFY_HOLD)
@@ -46359,7 +46368,7 @@ index 0000000..5f0adb1
 +			regs->scissor_width(), regs->scissor_height(), dtest, dwrite,
 +			m_ctx->program.vertex_program.base_address, regs->shader_program_address(), tex.c_str());
 +	}
-+	if (st.scene_valid && !st.aa_done && st.scene_draws && !scene_pair && scene_passes_done() && !st.resolve_wait)
++	if (st.scene_valid && !st.aa_done && st.scene_draws && !scene_pair && !st.small_bind && scene_passes_done() && !st.resolve_wait)
 +	{
 +		// The last run of draws into the scene pair is over (R2 draws it twice: geometry pre-pass, then the
 +		// material pass after the light passes). Anything else now (transparents, post, HUD): AA first.
@@ -47338,6 +47347,11 @@ index 0000000..5f0adb1
 +		{
 +			st.run_why = "scene sampled as a texture";
 +			r2aa_run();
++			if (st.small_bind)
++			{
++				st.small_bind = false;
++				r2aa_close_window();
++			}
 +			return;
 +		}
 +	}
@@ -47367,6 +47381,7 @@ index 0000000..5f0adb1
 +		p.h = m_ctx->fb.layout.height;
 +	}
 +	const bool scene_bind = color0 == st.scene_rt && zeta == st.scene_ds;
++	const bool was_small = std::exchange(st.small_bind, false); // RSX_AA_MAT_SMALL: leaving it is leaving the scene pair
 +	// RSX_AA_BIND_DEFER: the run may wait for the bound target's first draw only if that target stays full scale and
 +	// shares no scene memory (the state it would have after the run): linked / depth-latched / scene-memory binds run now
 +	const auto defer_ok = [&]() -> bool
@@ -47393,12 +47408,26 @@ index 0000000..5f0adb1
 +	if (st.scene_valid && st.scene_draws && !st.aa_done && st.rt_ptr && scene_passes_done() && !scene_bind)
 +	{
 +		auto& sc = res()->surface_cache;
++		const bool at_scene = was_small || (sc.m_bound_render_targets[0].first == st.scene_rt && sc.m_bound_depth_stencil.first == st.scene_ds);
 +		if (st.resolve_wait)
 +		{
 +			// The resolve pass (and whatever it drew into the scene address) is done once another target is bound
 +			if (color0 && color0 != st.scene_rt) { st.run_why = "bind after the resolve pass"; r2aa_run(); }
 +		}
-+		else if (sc.m_bound_render_targets[0].first == st.scene_rt && sc.m_bound_depth_stencil.first == st.scene_ds)
++		else if (at_scene && color0 && r2cfg().mat_small && r2cfg().split && r2cfg().strict && st.window && !st.defer_bind &&
++			m_ctx->fb.layout.width * 4u <= st.win_w && m_ctx->fb.layout.height * 4u <= st.win_h && defer_ok())
++		{
++			// RSX_AA_MAT_SMALL: the rest of the material pass may follow; the next bind or a read of the scene decides
++			st.small_bind = true;
++			st.stat_small++;
++			if (st.diag_small < 4)
++			{
++				st.diag_small++;
++				r2logd("small target f%u: %08x/%08x %ux%u bound after %u scene draws: the scene stays open (RSX_AA_MAT_SMALL=0: old rule)", st.frame,
++					color0, zeta, u32{m_ctx->fb.layout.width}, u32{m_ctx->fb.layout.height}, st.scene_draws);
++			}
++		}
++		else if (at_scene)
 +		{
 +			if (st.window && (color0 == st.scene_rt || !color0))
 +			{
