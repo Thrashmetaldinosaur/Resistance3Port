@@ -89,6 +89,7 @@ constexpr RowDef k_rows[] = {
     { "fov",           SRC_PCM,     CAT_DISPLAY,  "Field of view" },
     { "aspect",        SRC_PCM,     CAT_DISPLAY,  "Ultrawide / aspect ratio (restart)" },
     { "gamma",         SRC_PCX,     CAT_DISPLAY,  "Brightness (restart)" },
+    { "brighten",      SRC_PCX,     CAT_DISPLAY,  "Dark scene brightness" },
     { "hdr",           SRC_PCX,     CAT_DISPLAY,  "HDR output (restart)" },
     { "fsr",           SRC_PCM,     CAT_GRAPHICS, "Anti-aliasing (restart)" },
     { "upscale",       SRC_UPSCALE, CAT_GRAPHICS, "Upscaling (restart)" },

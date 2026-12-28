@@ -91,6 +91,7 @@ void r2rsx_prof_enable(int on);
 int r2rsx_prof_sample(double* frames, double* draws_per_frame, double* us_per_draw);
 /* RPCS3 side (VKR2PcExtras.cpp): live post-process parameters */
 extern volatile int g_pc_cvd_mode;                           /* 0 off, 1 protan, 2 deutan, 3 tritan */
+extern volatile int g_pc_brighten;                           /* dark scene brightness, 0 off .. 100 % */
 extern volatile int g_pc_hdr_active;                         /* the swapchain is HDR */
 extern volatile int g_pc_reflex_active;
 void r2pc_reflex_sleep(void);
@@ -914,6 +915,7 @@ static void live_fx_grain(const std::string& v) { fx_init(); s_fx_grain = v != "
 static void live_fx_dof(const std::string& v) { fx_init(); const int m = fx_dof_mode(v); if (m == 2) s_fx_ads = 0; s_fx_dof = m == 2 ? 1 : m; }
 static void live_fx_mb(const std::string& v) { fx_init(); s_fx_mb = v != "0"; }
 static void live_cvd(const std::string& v) { g_pc_cvd_mode = atoi(v.c_str()); }
+static void live_brighten(const std::string& v) { g_pc_brighten = atoi(v.c_str()); }
 static int crosshair_parse(const std::string& v) { return v == "dot" || v == "1" ? 1 : v == "cross" || v == "2" ? 2 : 0; }
 static void live_xhair(const std::string& v) { s_crosshair = crosshair_parse(v); }
 extern "C" void r3_hud_reticle_set(int on);     /* stubs.cpp: the game's own crosshair / hit markers */
@@ -994,7 +996,7 @@ extern "C" void r3_weapon_keys_set(int on);   /* r3_weaponkeys.cpp */
 static void live_wkeys(const std::string& v) { r3_weapon_keys_set(!v.empty() && v != "0"); }
 static const struct { const char* ini; const char* env; } s_remaster_keys[] = {
     { "wkeys", "PORT_WEAPON_KEYS" },
-    { "lut", ENVN("LUT") }, { "lutmix", ENVN("LUT_MIX") }, { "spatial", "PORT_SPATIAL_AUDIO" },
+    { "brighten", ENVN("BRIGHTEN") }, { "lut", ENVN("LUT") }, { "lutmix", ENVN("LUT_MIX") }, { "spatial", "PORT_SPATIAL_AUDIO" },
     { "fullrange", "PORT_AUDIO_FULL_RANGE" }, { "sixaxis", "PAD_SIXAXIS" }, { "adtrig", "PAD_ADAPTIVE_TRIGGERS" },
     { "mblur", "PORT_MBLUR" },
     { "texhd", "RSX_TEXTURES_HD" }, { "fsr_fxreactive", "RSX_FSR_FX_REACTIVE" }, { "decals", "R3_DECALS" },
@@ -1054,6 +1056,11 @@ static void opts_init(void)
     opt_add(L"Brightness", L"Picture gamma on top of the game's own brightness option (SDR; in HDR use HDR paper white). Takes effect on restart.",
             "gamma", "PS3_DISPLAY_GAMMA", 1,
             { {L"Game default", ""}, {L"Brighter", "0.9"}, {L"Brightest", "0.8"}, {L"Darker", "1.1"}, {L"Darkest", "1.2"} }, "", NULL);
+    opt_add(L"Dark scene brightness", L"Brightens the dark and middle tones, so dark places are easier to see. Black stays black and the "
+            L"colours stay, so the picture does not wash out. At once.",
+            "brighten", ENVN("BRIGHTEN"), 0,
+            { {L"Off", ""}, {L"+10%", "10"}, {L"+15%", "15"}, {L"+20%", "20"}, {L"+25%", "25"}, {L"+30%", "30"}, {L"+35%", "35"},
+              {L"+40%", "40"}, {L"+50%", "50"}, {L"+60%", "60"}, {L"+75%", "75"}, {L"+100%", "100"} }, "", live_brighten);
     /* same keys, values and env as the launcher's "ssao" / "aoquality" rows; the renderer reads them at start-up */
     opt_add(L"Ambient occlusion", L"Game: the game's own AO. CACAO replaces it (no slow fade-in). Port SSAO: the port's extra AO. CACAO: AMD FidelityFX CACAO. Takes effect on restart.",
             "ssao", ENVN("AO_MODE"), 1,

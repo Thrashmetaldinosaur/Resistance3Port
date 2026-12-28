@@ -53,6 +53,7 @@ The options are sorted into pages, each with group headings (the same pages as t
 | Graphics › Effects and accessibility (also in game: F10 › PC Options) | Aim-down-sights blur | **On**, Off | `R3_FX_ADS_BLUR` (`0` = off: the zoom depth-of-field node is released, so the DOF SPU job 419 and its RSX passes are skipped and aiming costs about the same as normal play. Cutscene / level DOF stay. The older `R3_FX_DOF=aim` means the same; a saved `fx_dof=aim` is migrated.) |
 | Graphics › Effects and accessibility | Motion blur | **On**, Off | `R3_FX_MOTIONBLUR` (`0` = off) |
 | Graphics › Effects and accessibility | Colour-blind filter | **Off**, Protanopia, Deuteranopia, Tritanopia | `R3_COLORBLIND` (`1` / `2` / `3`) |
+| Graphics › Effects and accessibility | Dark scene brightness | **Off**, +10 % .. +100 % | `R3_BRIGHTEN` (`0`..`100`; applies at once in the in-game menus) |
 | Graphics › PC remaster | Colour grading (LUT) (remaster) | **Off**, Original (identity), Custom; strength 100/75/50/25 % | `R3_LUT=<name>` (`luts\<name>.cube`), `R3_LUT_MIX=0..100` |
 | Graphics › PC remaster | HD texture pack (textures_hd) (remaster) | **Off** (PS3 original), On | `RSX_TEXTURES_HD` (`1` / `<folder>`); `RSX_TEXDUMP=hashes` lists the hashes only |
 | Graphics › PC remaster | Longer-lasting bullet holes (remaster) | **Off** (PS3 original), x2, x4, x8 | `R3_DECALS` (`2`-`8`: decal pool and lifetime x N; the pool is capped at 4096 and only grows when the level has the memory) |

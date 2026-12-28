@@ -187,6 +187,10 @@ static void register_extra_options()
                "Adjusts colours to make them easier to tell apart.",
                LX_ENV("COLORBLIND"), { {"Off", ""}, {"Protanopia  (red)", "1"}, {"Deuteranopia  (green)", "2"},
                                        {"Tritanopia  (blue)", "3"} }, 0, {}, "rpcs3");
+    add_option(SEC_X_FX, "brighten", "Dark scene brightness",
+               "Brightens the dark and middle tones. Black stays black, so the picture does not wash out.",
+               LX_ENV("BRIGHTEN"), { {"Off", ""}, {"+10%", "10"}, {"+15%", "15"}, {"+20%", "20"}, {"+25%", "25"}, {"+30%", "30"}, {"+35%", "35"},
+                                     {"+40%", "40"}, {"+50%", "50"}, {"+60%", "60"}, {"+75%", "75"}, {"+100%", "100"} }, 0, {}, "rpcs3");
     add_option(SEC_X_FX, "lut", "Colour grading (LUT)",
                "Applies a colour grading file from the luts folder. Off is the PS3 look.",
                LX_ENV("LUT"), { {"Off  (PS3 look)", ""}, {"Original (identity)", "original"}, {"Custom (luts\\custom.cube)", "custom"} },

@@ -20466,7 +20466,7 @@ index 7d5058b..08da87c 100644
  	VkFlags get_heap_compatible_buffer_types();
  
 diff --git a/rpcs3/Emu/RSX/VK/VKOverlays.cpp b/rpcs3/Emu/RSX/VK/VKOverlays.cpp
-index 2a00549..bd4771d 100644
+index 2a00549..4501bee 100644
 --- a/rpcs3/Emu/RSX/VK/VKOverlays.cpp
 +++ b/rpcs3/Emu/RSX/VK/VKOverlays.cpp
 @@ -4,6 +4,8 @@
@@ -20511,9 +20511,7 @@ index 2a00549..bd4771d 100644
 +	{
 +		std::vector<overlay_pass*> todo;
 +		for (overlay_pass* p : passes)
- 		{
--			m_vertex_shader.create(::glsl::program_domain::glsl_vertex_program, vs_src);
--			m_vertex_shader.compile();
++		{
 +			if (p && !p->compiled && p->r2_warm_state.load(std::memory_order_relaxed) == 0 &&
 +				std::find(todo.begin(), todo.end(), p) == todo.end())
 +			{
@@ -20521,21 +20519,22 @@ index 2a00549..bd4771d 100644
 +				todo.push_back(p);
 +			}
 +		}
- 
--			m_fragment_shader.create(::glsl::program_domain::glsl_fragment_program, fs_src);
--			m_fragment_shader.compile();
++
 +		if (todo.empty())
 +		{
 +			return;
 +		}
 +
 +		const auto finish = [](overlay_pass* p)
-+		{
+ 		{
+-			m_vertex_shader.create(::glsl::program_domain::glsl_vertex_program, vs_src);
+-			m_vertex_shader.compile();
 +			p->r2_warm_state.store(2, std::memory_order_release);
 +			p->r2_warm_state.notify_all();
 +		};
  
--			compiled = true;
+-			m_fragment_shader.create(::glsl::program_domain::glsl_fragment_program, fs_src);
+-			m_fragment_shader.compile();
 +		const bool started = r2_prewarm_spawn([todo, finish]
 +		{
 +			for (overlay_pass* p : todo)
@@ -20552,7 +20551,8 @@ index 2a00549..bd4771d 100644
 +				finish(p);
 +			}
 +		});
-+
+ 
+-			compiled = true;
 +		if (!started)
 +		{
 +			for (overlay_pass* p : todo)
@@ -20632,12 +20632,16 @@ index 2a00549..bd4771d 100644
  
  		std::vector<vk::image_view*> views;
  		views.reserve(2);
-@@ -953,9 +1056,12 @@ namespace vk
+@@ -953,9 +1056,16 @@ namespace vk
  			views.push_back(img->get_view(rsx::default_remap_vector.with_encoding(VK_REMAP_IDENTITY)));
  		}
  
 +		vk::image_view* lut = (config.stereo_display_mode == 0 && views.size() < 2) ? r2pc_lut_view(cmd) : nullptr; // remaster colour LUT
-+		if (config.stereo_display_mode == 0) config.right_anaglyph_matrix[2].rgba[0] = lut ? 1.f : 0.f;
++		if (config.stereo_display_mode == 0)
++		{
++			config.right_anaglyph_matrix[2].rgba[0] = lut ? 1.f : 0.f;
++			config.right_anaglyph_matrix[2].rgba[1] = std::clamp(static_cast<int>(g_pc_brighten), 0, 100) * 0.01f; // dark scene brightness
++		}
 +
  		if (views.size() < 2)
  		{
@@ -36344,10 +36348,10 @@ index 0000000..1071786
 +}
 diff --git a/rpcs3/Emu/RSX/VK/VKR2PcExtras.cpp b/rpcs3/Emu/RSX/VK/VKR2PcExtras.cpp
 new file mode 100644
-index 0000000..c9cc9d5
+index 0000000..9fbc470
 --- /dev/null
 +++ b/rpcs3/Emu/RSX/VK/VKR2PcExtras.cpp
-@@ -0,0 +1,679 @@
+@@ -0,0 +1,695 @@
 +// R2PORT PC extras (not upstream RPCS3): HDR output, colour-blind filter, NVIDIA Reflex.
 +//
 +//  * HDR (R2_HDR=0 / auto / 1 HDR10 / scrgb, R2_HDR_PAPER nits, R2_HDR_PEAK nits, R2_HDR_SAT 0..2;
@@ -36358,6 +36362,8 @@ index 0000000..c9cc9d5
 +//    towards the display peak, and encodes PQ / scRGB. VK_EXT_hdr_metadata sends the
 +//    mastering metadata. Windows HDR off or no HDR swapchain format -> SDR, logged.
 +//  * Colour-blind filter (R2_COLORBLIND=1/2/3, live via g_pc_cvd_mode): daltonization in the same pass.
++//  * Dark scene brightness (R3_BRIGHTEN=0..100 %, live via g_pc_brighten): lifts dark and middle tones by brightness in the
++//    same pass, so hue and saturation stay; black stays black and white stays white. 25 = middle tones about 25 % brighter.
 +//  * Reflex (R2_REFLEX=1, 2 = boost): VK_NV_low_latency2 sleep mode on the swapchain and a
 +//    vkLatencySleepNV at the start of each game frame (r2pc_reflex_sleep, called by the game's
 +//    frame limiter). minimumIntervalUs stays 0: the game's own limiter remains the only limiter.
@@ -36389,6 +36395,7 @@ index 0000000..c9cc9d5
 +extern "C"
 +{
 +	volatile int g_pc_cvd_mode = 0;
++	volatile int g_pc_brighten = 0;
 +	volatile int g_pc_hdr_active = 0;
 +	volatile int g_pc_reflex_active = 0;
 +	volatile int g_pc_antilag_active = 0;
@@ -36637,7 +36644,7 @@ index 0000000..c9cc9d5
 +
 +extern "C" int r2pc_post_active(void)
 +{
-+	return g_pc_hdr_active || g_pc_cvd_mode || r2pc_lut_pixels() != nullptr;
++	return g_pc_hdr_active || g_pc_cvd_mode || g_pc_brighten > 0 || r2pc_lut_pixels() != nullptr;
 +}
 +
 +// R2PORT (perf): R3_REFLEX_SLEEP_AUTO / R2_REFLEX_SLEEP_AUTO (default on; 0 = off, N >= 100 = threshold in us,
@@ -36985,6 +36992,18 @@ index 0000000..c9cc9d5
 +	vec3 b = mix(mix(r2pc_lutf(i + ivec3(0, 0, 1)), r2pc_lutf(i + ivec3(1, 0, 1)), f.x), mix(r2pc_lutf(i + ivec3(0, 1, 1)), r2pc_lutf(i + ivec3(1, 1, 1)), f.x), f.y);
 +	return mix(a, b, f.z);
 +}
++// Dark scene brightness: scales the colour by lifted / old brightness. The lift fades in from black (0 .. 0.2), so the
++// darkest shadows keep their depth; a channel that would pass 1 is pulled towards the pixel's own brightness.
++vec3 r2pc_brighten(vec3 c, float amount)
++{
++	c = clamp(c, 0.0, 1.0);
++	float y = dot(c, vec3(0.2126, 0.7152, 0.0722));
++	if (y < 0.0001) return c;
++	float t = y + amount * smoothstep(0.0, 0.2, y) * (pow(y, 0.54) - y);
++	c *= t / y;
++	float m = max(c.r, max(c.g, c.b));
++	return m > 1.0 ? mix(vec3(t), c, (1.0 - t) / (m - t)) : c;
++}
 +vec4 r2pc_post(vec4 o)
 +{
 +	if (stereo_display_mode != STEREO_MODE_DISABLED) return o;
@@ -36994,6 +37013,7 @@ index 0000000..c9cc9d5
 +	if (hdr > 0 && right_anaglyph_matrix[1].z > 1.5) // R3 #13: *_HDR_SANITIZE, bit test (*_HDR_FIX)
 +		c = mix(c, vec3(0.0), greaterThan(floatBitsToUint(c) & uvec3(0x7FFFFFFFu), uvec3(0x7F800000u)));
 +	else if (hdr > 0 && right_anaglyph_matrix[1].z > 0.5) c = mix(c, vec3(0.0), isnan(c)); // R3 #13: *_HDR_SANITIZE
++	if (right_anaglyph_matrix[2].y > 0.0) c = r2pc_brighten(c, right_anaglyph_matrix[2].y);
 +	if (right_anaglyph_matrix[2].x > 0.5) c = r2pc_lut(c); // remaster colour LUT (fs1 = the 256x16 LUT)
 +	if (cvd > 0) c = r2pc_cvd(c, cvd);
 +	if (hdr > 0) c = r2pc_hdr(c, gl_FragCoord.xy, hdr, right_anaglyph_matrix[1].x, right_anaglyph_matrix[1].y, right_anaglyph_matrix[0].z);
@@ -37029,10 +37049,10 @@ index 0000000..c9cc9d5
 +}
 diff --git a/rpcs3/Emu/RSX/VK/VKR2PcExtras.h b/rpcs3/Emu/RSX/VK/VKR2PcExtras.h
 new file mode 100644
-index 0000000..536c08e
+index 0000000..b8882d4
 --- /dev/null
 +++ b/rpcs3/Emu/RSX/VK/VKR2PcExtras.h
-@@ -0,0 +1,30 @@
+@@ -0,0 +1,31 @@
 +// R2PORT PC extras: HDR output, colour-blind filter and NVIDIA Reflex for the Vulkan present path.
 +// All of it is off unless asked for (R2_HDR / R2_COLORBLIND / R2_REFLEX, or the R3_ names).
 +#pragma once
@@ -37043,6 +37063,7 @@ index 0000000..536c08e
 +extern "C"
 +{
 +	extern volatile int g_pc_cvd_mode;      // 0 off, 1 protanopia, 2 deuteranopia, 3 tritanopia (live)
++	extern volatile int g_pc_brighten;      // dark scene brightness, 0 off .. 100 % (live)
 +	extern volatile int g_pc_hdr_active;    // 0 SDR, 1 HDR10 (PQ), 2 scRGB
 +	extern volatile int g_pc_reflex_active; // VK_NV_low_latency2 sleep mode is on
 +	extern volatile int g_pc_antilag_active; // AMD Anti-Lag 2 (VK_AMD_anti_lag) is on

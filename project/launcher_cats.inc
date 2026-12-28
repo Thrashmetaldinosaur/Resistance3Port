@@ -9,7 +9,7 @@
 #define P_HIDDEN (-1)
 struct CatGroup { int page; const char* head; const char* keys; };
 static const CatGroup g_cat[] = {
-    { P_DISPLAY,  "SCREEN",                        "display window monitor winremember resizable altenter minpause altmenu accesskeys aspect hudfix gamma" },
+    { P_DISPLAY,  "SCREEN",                        "display window monitor winremember resizable altenter minpause altmenu accesskeys aspect hudfix gamma brighten" },
     { P_DISPLAY,  "FRAME RATE",                    "fps vsync menufps present dsync refreshswitch" },
     { P_DISPLAY,  "HDR",                           "hdr hdr_paper hdr_peak hdr_sat" },
     { P_GRAPHICS, "RESOLUTION",                    "res dynres dynresfloor filter" },
